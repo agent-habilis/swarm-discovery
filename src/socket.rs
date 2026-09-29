@@ -167,6 +167,11 @@ fn socket_v4_in_group(
     // on further interfaces is instead set up by
     // `Sockets::join_group_on_main_v4`, which joins the group per interface on
     // this main wildcard socket.
+    //
+    // A host without a default or multicast route (e.g. an offline access
+    // point) has no interface to resolve INADDR_ANY to, and the kernel fails
+    // this join with ENODEV. The per-interface joins still cover reception
+    // there, so only an interface-specific join is fatal.
     match socket.join_multicast_v4(&MDNS_IPV4, &group_on) {
         Err(source) if interface_addr.is_some() => {
             return Err(SocketError::JoinMulticast {
@@ -216,7 +221,12 @@ fn socket_v4_in_group(
 /// nothing joins again.
 fn note_first_join(family: IP, joined: std::io::Result<()>) {
     if let Err(e) = joined {
-        tracing::debug!("could not join the multicast group on {family}: {e}");
+        match family {
+            IP::Ipv4 => tracing::warn!(
+                "could not join multicast group on the default interface, continuing: {e}"
+            ),
+            IP::Ipv6 => tracing::debug!("could not join the multicast group on {family}: {e}"),
+        }
     }
 }
 
