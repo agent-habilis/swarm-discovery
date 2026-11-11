@@ -3,10 +3,11 @@ use hickory_proto::op::Message;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     collections::HashMap,
+    io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     },
 };
 use thiserror::Error;
@@ -308,18 +309,26 @@ fn socket_v6_in_group(group_on: u32) -> Result<UdpSocket, SocketError> {
     })
 }
 
-#[derive(Clone, Debug)]
-struct InterfaceSocketV4 {
-    socket: Arc<UdpSocket>,
-    send_failing: Arc<AtomicBool>,
-}
+/// Which interface-specific sends are currently failing, and with what.
+///
+/// An interface that can never send multicast (e.g. a WireGuard tunnel, which
+/// has no MULTICAST flag and answers with ENOKEY) would otherwise log the same
+/// error on every round. A failure is reported once, and again only when the
+/// error changes.
+#[derive(Debug, Default)]
+struct SendFailures(Mutex<HashMap<Ipv4Addr, (io::ErrorKind, Option<i32>)>>);
 
-impl InterfaceSocketV4 {
-    fn new(socket: UdpSocket) -> Self {
-        Self {
-            socket: Arc::new(socket),
-            send_failing: Arc::new(AtomicBool::new(false)),
-        }
+impl SendFailures {
+    /// Records a failed send; returns true if it differs from the last one
+    /// recorded for this interface and should be logged.
+    fn failed(&self, addr: Ipv4Addr, error: &io::Error) -> bool {
+        let key = (error.kind(), error.raw_os_error());
+        self.0.lock().unwrap().insert(addr, key) != Some(key)
+    }
+
+    /// Records a successful send; returns true if the interface was failing.
+    fn succeeded(&self, addr: Ipv4Addr) -> bool {
+        self.0.lock().unwrap().remove(&addr).is_some()
     }
 }
 
@@ -328,7 +337,8 @@ pub struct Sockets {
     v4: Option<Arc<UdpSocket>>,
     v6: Option<Arc<UdpSocket>>,
     v6_iface: u32,
-    interface_sockets_v4: Arc<RwLock<HashMap<Ipv4Addr, InterfaceSocketV4>>>,
+    interface_sockets_v4: Arc<RwLock<HashMap<Ipv4Addr, Arc<UdpSocket>>>>,
+    send_failures_v4: Arc<SendFailures>,
     v4_send_failing: Arc<AtomicBool>,
     v6_send_failing: Arc<AtomicBool>,
     #[cfg(test)]
@@ -345,7 +355,7 @@ impl Sockets {
             match socket_v4(Some(*addr)) {
                 Ok(socket) => {
                     tracing::debug!("Created interface-specific socket for {}", addr);
-                    interface_sockets_v4.insert(*addr, InterfaceSocketV4::new(socket));
+                    interface_sockets_v4.insert(*addr, Arc::new(socket));
                 }
                 Err(e) => {
                     tracing::warn!("Failed to create interface socket for {}: {}", addr, e);
@@ -353,6 +363,7 @@ impl Sockets {
             }
         }
         let interface_sockets_v4 = Arc::new(RwLock::new(interface_sockets_v4));
+        let send_failures_v4 = Arc::new(SendFailures::default());
 
         let sockets = match class {
             IpClass::Auto => {
@@ -361,6 +372,7 @@ impl Sockets {
                     v6: socket_v6().ok().map(Arc::new),
                     v6_iface: 0,
                     interface_sockets_v4: interface_sockets_v4.clone(),
+                    send_failures_v4: send_failures_v4.clone(),
                     v4_send_failing: Arc::new(AtomicBool::new(false)),
                     v6_send_failing: Arc::new(AtomicBool::new(false)),
                     #[cfg(test)]
@@ -384,6 +396,7 @@ impl Sockets {
                     .transpose()?,
                 v6_iface: 0,
                 interface_sockets_v4: interface_sockets_v4.clone(),
+                send_failures_v4: send_failures_v4.clone(),
                 v4_send_failing: Arc::new(AtomicBool::new(false)),
                 v6_send_failing: Arc::new(AtomicBool::new(false)),
                 #[cfg(test)]
@@ -407,7 +420,7 @@ impl Sockets {
         let mut interface_sockets_v4 = HashMap::new();
         for addr in &multicast_interfaces {
             if let Ok(socket) = socket_v4(Some(*addr)) {
-                interface_sockets_v4.insert(*addr, InterfaceSocketV4::new(socket));
+                interface_sockets_v4.insert(*addr, Arc::new(socket));
             }
         }
         let (v6, v6_iface) = match v6 {
@@ -419,6 +432,7 @@ impl Sockets {
             v6,
             v6_iface,
             interface_sockets_v4: Arc::new(RwLock::new(interface_sockets_v4)),
+            send_failures_v4: Arc::new(SendFailures::default()),
             v4_send_failing: Arc::new(AtomicBool::new(false)),
             v6_send_failing: Arc::new(AtomicBool::new(false)),
             refreshes_v4: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -542,7 +556,7 @@ impl Sockets {
             match interfaces.entry(addr) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     tracing::info!("Added interface {} for multicast", addr);
-                    entry.insert(InterfaceSocketV4::new(socket));
+                    entry.insert(Arc::new(socket));
                     self.join_group_on_main_v4(addr);
                 }
                 std::collections::hash_map::Entry::Occupied(_) => {
@@ -564,6 +578,7 @@ impl Sockets {
             drop(interfaces);
             // drop socket outside the lock
             drop(socket);
+            self.send_failures_v4.succeeded(addr);
             tracing::info!("Removed interface {} from multicast", addr);
 
             true
@@ -575,7 +590,7 @@ impl Sockets {
     /// Get the socket for a specific IPv4 interface
     pub fn get_interface_socket_v4(&self, addr: Ipv4Addr) -> Option<Arc<UdpSocket>> {
         let interfaces = self.interface_sockets_v4.read().unwrap();
-        interfaces.get(&addr).map(|iface| Arc::clone(&iface.socket))
+        interfaces.get(&addr).map(Arc::clone)
     }
 
     /// Get all interface addresses that have sockets
@@ -707,15 +722,21 @@ impl Sockets {
 
         // Send on all IPv4 interface-specific sockets
         let interfaces = self.interface_sockets_v4.read().unwrap().clone();
-        for (addr, iface) in interfaces.iter() {
-            if let Err(e) = iface.socket.send_to(bytes, (MDNS_IPV4, MDNS_PORT)).await {
-                if !iface.send_failing.swap(true, Ordering::Relaxed) {
-                    tracing::error!("error sending mDNS on interface {}: {}", addr, e);
+        for (addr, socket) in interfaces.iter() {
+            if let Err(e) = socket.send_to(bytes, (MDNS_IPV4, MDNS_PORT)).await {
+                if self.send_failures_v4.failed(*addr, &e) {
+                    tracing::error!(
+                        "error sending mDNS on interface {}: {} (not repeated while it persists)",
+                        addr,
+                        e
+                    );
                 } else {
                     tracing::debug!("error sending mDNS on interface {}: {}", addr, e);
                 }
             } else {
-                iface.send_failing.store(false, Ordering::Relaxed);
+                if self.send_failures_v4.succeeded(*addr) {
+                    tracing::info!("sending mDNS on interface {} works again", addr);
+                }
                 tracing::debug!(
                     addr = %addr,
                     q = msg.queries.len(),
@@ -1152,5 +1173,30 @@ mod tests {
             leaked, 0,
             "removed interface 127.0.0.1 was rejoined by refresh in {leaked} of {iterations} rounds"
         );
+    }
+
+    #[test]
+    fn repeated_send_failures_are_reported_once() {
+        let failures = SendFailures::default();
+        let tunnel = Ipv4Addr::new(10, 99, 99, 132);
+        let enokey = || io::Error::from_raw_os_error(126);
+
+        assert!(failures.failed(tunnel, &enokey()));
+        assert!(!failures.failed(tunnel, &enokey()));
+        // a different error on the same interface is reported again
+        assert!(failures.failed(tunnel, &io::Error::from_raw_os_error(101)));
+
+        assert!(failures.succeeded(tunnel));
+        assert!(!failures.succeeded(tunnel));
+        // and a failure after recovering counts as new
+        assert!(failures.failed(tunnel, &enokey()));
+    }
+
+    #[test]
+    fn interfaces_are_tracked_separately() {
+        let failures = SendFailures::default();
+        let error = io::Error::from_raw_os_error(126);
+        assert!(failures.failed(Ipv4Addr::new(10, 0, 0, 1), &error));
+        assert!(failures.failed(Ipv4Addr::new(10, 0, 0, 2), &error));
     }
 }
