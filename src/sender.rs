@@ -12,9 +12,23 @@ use hickory_proto::{
     },
 };
 use rand::{rng, RngExt};
-use std::{collections::BTreeMap, net::IpAddr, str::FromStr, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::IpAddr,
+    str::FromStr,
+    time::{Duration, Instant},
+};
 
 const RESPONSE_DELAY: Duration = Duration::from_millis(100);
+
+/// How often a new or changed record is announced without a query (RFC 6762, section 8.3).
+const ANNOUNCEMENTS: u32 = 2;
+
+/// The shortest time between two announcements of one node (RFC 6762, section 8.3).
+const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Several changes of a record that come together are announced once.
+const ANNOUNCE_DELAY: Duration = Duration::from_millis(20);
 
 pub enum MdnsMsg {
     QueryV4,
@@ -23,6 +37,58 @@ pub enum MdnsMsg {
     Timeout(usize),
     SizeUpdate(usize),
     Update(guardian::Input),
+    Announce(u32),
+}
+
+/// Announces the record of this node when it is new or changed. A node that only answers queries is
+/// not heard for a long time in a large swarm: it stays silent when enough others answered.
+#[derive(Default)]
+struct Announcer {
+    left: u32,
+    last: Option<Instant>,
+    /// The number of the announcement that is due next. A message with an older number is void.
+    due: u32,
+}
+
+impl Announcer {
+    /// The record is new or changed: announce it [`ANNOUNCEMENTS`] times.
+    fn restart(&mut self, me: ActoRef<MdnsMsg>) {
+        self.left = ANNOUNCEMENTS;
+        self.schedule(me);
+    }
+
+    fn schedule(&mut self, me: ActoRef<MdnsMsg>) {
+        self.due = self.due.wrapping_add(1);
+        let due = self.due;
+        let since_last = self.last.map(|last| last.elapsed());
+        let delay = since_last
+            .map_or(Duration::ZERO, |since| {
+                ANNOUNCE_INTERVAL.saturating_sub(since)
+            })
+            .max(ANNOUNCE_DELAY);
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            me.send(MdnsMsg::Announce(due));
+        });
+    }
+
+    async fn announce(
+        &mut self,
+        due: u32,
+        response: Option<&Message>,
+        sockets: &Sockets,
+        me: ActoRef<MdnsMsg>,
+    ) {
+        let Some(response) = response.filter(|_| due == self.due && self.left > 0) else {
+            return;
+        };
+        sockets.send_msg(response, Mode::Any).await;
+        self.last = Some(Instant::now());
+        self.left -= 1;
+        if self.left > 0 {
+            self.schedule(me);
+        }
+    }
 }
 
 pub async fn sender(
@@ -48,6 +114,8 @@ pub async fn sender(
     let mut swarm_size = 1;
     let mut extra_delay = Duration::ZERO;
     let mut has_responded = false;
+    let mut announcer = Announcer::default();
+    announcer.restart(ctx.me());
 
     loop {
         let me = ctx.me();
@@ -86,6 +154,13 @@ pub async fn sender(
                     }
                     MdnsMsg::Update(msg) => {
                         response = update_response(&mut discoverer, &service_name, msg);
+                        announcer.restart(ctx.me());
+                    }
+                    MdnsMsg::Announce(due) => {
+                        let me = ctx.me();
+                        announcer
+                            .announce(due, response.as_ref(), &sockets, me)
+                            .await;
                     }
                 }
             } else {
@@ -140,6 +215,13 @@ pub async fn sender(
                     }
                     MdnsMsg::Update(msg) => {
                         response = update_response(&mut discoverer, &service_name, msg);
+                        announcer.restart(ctx.me());
+                    }
+                    MdnsMsg::Announce(due) => {
+                        let me = ctx.me();
+                        announcer
+                            .announce(due, response.as_ref(), &sockets, me)
+                            .await;
                     }
                     MdnsMsg::QueryV4 => {}
                     MdnsMsg::QueryV6 => {}
