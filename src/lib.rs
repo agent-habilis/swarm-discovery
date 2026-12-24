@@ -379,10 +379,7 @@ impl Discoverer {
         let _entered = handle.enter();
         let sockets = Sockets::new(self.class, self.multicast_interfaces.clone())?;
         tracing::trace!(?sockets, "created new sockets");
-        self.spawn_on(handle, sockets)
-    }
 
-    fn spawn_on(self, handle: &Handle, sockets: Sockets) -> Result<DropGuard, SpawnError> {
         let service_name = Name::from_str(&format!("_{}.{}.local.", self.name, self.protocol))
             .map_err(|source| SpawnError::ServiceName {
                 source,
@@ -401,16 +398,20 @@ impl Discoverer {
                 service_name: service_name.clone(),
             })?;
 
+        Ok(self.start(handle, sockets, service_name))
+    }
+
+    fn start(self, handle: &Handle, sockets: Sockets, service_name: Name) -> DropGuard {
         let rt = AcTokio::from_handle("swarm-discovery", handle.clone());
         let SupervisionRef { me, handle } = rt.spawn_actor("guardian", move |ctx| {
             guardian::guardian(ctx, self, sockets, service_name)
         });
 
-        Ok(DropGuard {
+        DropGuard {
             task: Some(handle),
             aref: me,
             _rt: rt,
-        })
+        }
     }
 }
 
@@ -522,14 +523,15 @@ mod tests {
     async fn a_node_that_lost_the_multicast_group_hears_again() {
         let handle = Handle::current();
         let service = format!("lost{}", std::process::id());
+        let service_name =
+            Name::from_str(&format!("_{service}._udp.local.")).expect("a service name");
         let (sender, mut heard) = mpsc::unbounded_channel();
         let sockets = Sockets::new(IpClass::V4Only, Vec::new()).expect("the sockets");
         let _reader = Discoverer::new_interactive(service.clone(), "reader".to_owned())
             .with_callback(move |peer, _| {
                 sender.send(peer.to_owned()).ok();
             })
-            .spawn_on(&handle, sockets.clone())
-            .expect("the reader starts");
+            .start(&handle, sockets.clone(), service_name);
         let socket = sockets.v4().expect("an IPv4 socket");
         socket
             .leave_multicast_v4(socket::MDNS_IPV4, Ipv4Addr::UNSPECIFIED)
