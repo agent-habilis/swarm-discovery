@@ -379,7 +379,10 @@ impl Discoverer {
         let _entered = handle.enter();
         let sockets = Sockets::new(self.class, self.multicast_interfaces.clone())?;
         tracing::trace!(?sockets, "created new sockets");
+        self.spawn_on(handle, sockets)
+    }
 
+    fn spawn_on(self, handle: &Handle, sockets: Sockets) -> Result<DropGuard, SpawnError> {
         let service_name = Name::from_str(&format!("_{}.{}.local.", self.name, self.protocol))
             .map_err(|source| SpawnError::ServiceName {
                 source,
@@ -512,6 +515,39 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use tokio::sync::mpsc;
+
+    /// A change of the network can end the membership of a socket in the multicast group, and the socket gives no
+    /// error. The node hears nothing from then on, not even its own queries.
+    #[tokio::test]
+    async fn a_node_that_lost_the_multicast_group_hears_again() {
+        let handle = Handle::current();
+        let service = format!("lost{}", std::process::id());
+        let (sender, mut heard) = mpsc::unbounded_channel();
+        let sockets = Sockets::new(IpClass::V4Only, Vec::new()).expect("the sockets");
+        let _reader = Discoverer::new_interactive(service.clone(), "reader".to_owned())
+            .with_callback(move |peer, _| {
+                sender.send(peer.to_owned()).ok();
+            })
+            .spawn_on(&handle, sockets.clone())
+            .expect("the reader starts");
+        let socket = sockets.v4().expect("an IPv4 socket");
+        socket
+            .leave_multicast_v4(socket::MDNS_IPV4, Ipv4Addr::UNSPECIFIED)
+            .expect("the reader leaves the group");
+
+        let _writer = Discoverer::new_interactive(service, "writer".to_owned())
+            .with_ip_class(IpClass::V4Only)
+            .with_addrs(1, [IpAddr::from([192, 0, 2, 2])])
+            .spawn(&handle)
+            .expect("the writer starts");
+
+        let first = tokio::time::timeout(Duration::from_secs(10), heard.recv()).await;
+        assert_eq!(
+            first.ok().flatten().as_deref(),
+            Some("writer"),
+            "a node that lost the group did not hear the writer within 10 s"
+        );
+    }
 
     #[tokio::test]
     async fn test_change_addresses() {
