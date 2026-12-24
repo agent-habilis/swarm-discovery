@@ -27,6 +27,11 @@ const ANNOUNCEMENTS: u32 = 2;
 /// The shortest time between two announcements of one node (RFC 6762, section 8.3).
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// A node answers in 1 of `swarm_size / cutoff` rounds when the others follow the same rules, and the others drop it
+/// after 3 times that time (see `updater`). After 2 times that time with no answer it answers in any case: some node
+/// does not follow the rules, for example a node that hears nothing and so never stays silent.
+const SILENT_PERIODS: u32 = 2;
+
 /// Several changes of a record that come together are announced once.
 const ANNOUNCE_DELAY: Duration = Duration::from_millis(20);
 
@@ -116,6 +121,7 @@ pub async fn sender(
     let mut has_responded = false;
     let mut announcer = Announcer::default();
     announcer.restart(ctx.me());
+    let mut last_answer = Instant::now();
 
     loop {
         let me = ctx.me();
@@ -190,6 +196,8 @@ pub async fn sender(
             me.send(MdnsMsg::Timeout(timeout_count));
         });
 
+        let silence_limit = tau * SILENT_PERIODS * (swarm_size as u32).div_ceil(cutoff).max(1);
+        let must_answer = last_answer.elapsed() >= silence_limit;
         let mut response_count = 0;
         has_responded = false;
         loop {
@@ -198,7 +206,7 @@ pub async fn sender(
                     MdnsMsg::Response(resp) => {
                         response_count += resp.len() as u32;
                         updater.send(updater::Input::Peers(resp));
-                        if response_count >= cutoff {
+                        if response_count >= cutoff && !must_answer {
                             timeout.abort();
                             break;
                         }
@@ -206,6 +214,7 @@ pub async fn sender(
                     MdnsMsg::Timeout(count) if count == timeout_count => {
                         if let Some(response) = &response {
                             sockets.send_msg(response, mode).await;
+                            last_answer = Instant::now();
                             has_responded = true;
                         }
                         break;
