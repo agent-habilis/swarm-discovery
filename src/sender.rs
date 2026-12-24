@@ -32,6 +32,10 @@ const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(1);
 /// does not follow the rules, for example a node that hears nothing and so never stays silent.
 const SILENT_PERIODS: u32 = 2;
 
+/// A node hears its own queries. After so many queries in a row with nothing heard, it is no longer in the
+/// multicast group: a change of the network ends the membership, and the socket gives no error.
+const DEAF_QUERIES: u32 = 3;
+
 /// Several changes of a record that come together are announced once.
 const ANNOUNCE_DELAY: Duration = Duration::from_millis(20);
 
@@ -122,6 +126,8 @@ pub async fn sender(
     let mut announcer = Announcer::default();
     announcer.restart(ctx.me());
     let mut last_answer = Instant::now();
+    let mut heard = true;
+    let mut unheard_queries = 0;
 
     loop {
         let me = ctx.me();
@@ -140,17 +146,27 @@ pub async fn sender(
             if let ActoInput::Message(msg) = ctx.recv().await {
                 match msg {
                     MdnsMsg::QueryV4 => {
+                        heard = true;
                         timeout.abort();
                         break Mode::V4;
                     }
                     MdnsMsg::QueryV6 => {
+                        heard = true;
                         timeout.abort();
                         break Mode::V6;
                     }
                     MdnsMsg::Response(resp) => {
+                        heard = true;
                         updater.send(updater::Input::Peers(resp));
                     }
                     MdnsMsg::Timeout(count) if count == timeout_count => {
+                        unheard_queries = if heard { 0 } else { unheard_queries + 1 };
+                        heard = false;
+                        if unheard_queries >= DEAF_QUERIES {
+                            unheard_queries = 0;
+                            sockets.join_again();
+                            announcer.restart(ctx.me());
+                        }
                         sockets.send_msg(&query, Mode::Any).await;
                         break Mode::Any;
                     }
@@ -204,6 +220,7 @@ pub async fn sender(
             if let ActoInput::Message(msg) = ctx.recv().await {
                 match msg {
                     MdnsMsg::Response(resp) => {
+                        heard = true;
                         response_count += resp.len() as u32;
                         updater.send(updater::Input::Peers(resp));
                         if response_count >= cutoff && !must_answer {
@@ -232,8 +249,7 @@ pub async fn sender(
                             .announce(due, response.as_ref(), &sockets, me)
                             .await;
                     }
-                    MdnsMsg::QueryV4 => {}
-                    MdnsMsg::QueryV6 => {}
+                    MdnsMsg::QueryV4 | MdnsMsg::QueryV6 => heard = true,
                     MdnsMsg::Timeout(_) => {}
                 }
             }

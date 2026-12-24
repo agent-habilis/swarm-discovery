@@ -339,6 +339,25 @@ impl Sockets {
         }
     }
 
+    /// Joins the multicast group again on each interface. The kernel can hold a membership that no longer
+    /// receives, so the old one is left first. An error is no fault here: with no network there is nothing to join.
+    pub fn join_again(&self) {
+        if let Some(v4) = &self.v4 {
+            let left = v4.leave_multicast_v4(MDNS_IPV4, Ipv4Addr::UNSPECIFIED);
+            let joined = v4.join_multicast_v4(MDNS_IPV4, Ipv4Addr::UNSPECIFIED);
+            tracing::debug!(?left, ?joined, "joined the multicast group again on IPv4");
+        }
+        for addr in self.get_all_interface_addresses_v4() {
+            self.leave_group_on_main_v4(addr);
+            self.join_group_on_main_v4(addr);
+        }
+        if let Some(v6) = &self.v6 {
+            let left = v6.leave_multicast_v6(&MDNS_IPV6, 0);
+            let joined = v6.join_multicast_v6(&MDNS_IPV6, 0);
+            tracing::debug!(?left, ?joined, "joined the multicast group again on IPv6");
+        }
+    }
+
     /// Add a new IPv4 interface for multicast operations.
     /// Returns Ok(()) if the socket was successfully created and added.
     pub fn add_interface_v4(&self, addr: Ipv4Addr) -> Result<(), SocketError> {
