@@ -691,7 +691,9 @@ mod tests {
             rr::{rdata, RData, Record},
         };
 
-        let Some(v6) = socket::socket_v6_for_test() else {
+        // Bind IPv6 to an ephemeral port (!= 5353) so outgoing queries succeed on ff02::fb:5353
+        // while the socket never receives them back on any OS or virtual bridge.
+        let Some(v6) = socket::socket_v6_for_test_on_port(0) else {
             eprintln!("skipping test: no IPv6 multicast interface available");
             return;
         };
@@ -749,8 +751,6 @@ mod tests {
             }
         });
 
-        v6.set_multicast_loop_v6(false)
-            .expect("disable IPv6 multicast loop");
         let writer_sockets = Sockets::from_parts_for_test(
             Some(socket::socket_v4(None).expect("v4 socket")),
             Some(v6),
@@ -759,11 +759,13 @@ mod tests {
         let _writer = Discoverer::new_interactive(service, "writer".to_owned())
             .with_cadence(Duration::from_millis(150))
             .with_addrs(1, [IpAddr::from([192, 0, 2, 2])])
-            .start(&handle, writer_sockets, service_name);
+            .start(&handle, writer_sockets.clone(), service_name);
 
         // Wait for the two initial announcements (at 20 ms and ~1.02 s) to finish.
         tokio::time::sleep(Duration::from_millis(1500)).await;
         while rx.try_recv().is_ok() {}
+
+        let refreshes_before = writer_sockets.refresh_count(socket::IP::Ipv6);
 
         // For 4 s (well under the 8.9 s silence limit for 30 peers), IPv6 refreshes ~3 times.
         let mut extra_announcements = 0usize;
@@ -773,9 +775,14 @@ mod tests {
         }
         suppressor.abort();
 
+        let refreshes_during = writer_sockets.refresh_count(socket::IP::Ipv6) - refreshes_before;
+        assert!(
+            refreshes_during >= 1,
+            "expected at least one IPv6 multicast refresh during the 4 s observation window"
+        );
         assert_eq!(
             extra_announcements, 0,
-            "refreshing a silent family triggered {extra_announcements} extra announcements"
+            "refreshing a silent family {refreshes_during} times triggered {extra_announcements} extra announcements"
         );
     }
 

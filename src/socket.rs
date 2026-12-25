@@ -255,6 +255,10 @@ pub struct Sockets {
     v4: Option<Arc<UdpSocket>>,
     v6: Option<Arc<UdpSocket>>,
     interface_sockets_v4: Arc<RwLock<HashMap<Ipv4Addr, Arc<UdpSocket>>>>,
+    #[cfg(test)]
+    refreshes_v4: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    refreshes_v6: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Sockets {
@@ -280,6 +284,10 @@ impl Sockets {
                     v4: socket_v4(None).ok().map(Arc::new),
                     v6: socket_v6().ok().map(Arc::new),
                     interface_sockets_v4: interface_sockets_v4.clone(),
+                    #[cfg(test)]
+                    refreshes_v4: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    #[cfg(test)]
+                    refreshes_v6: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 };
                 if socket.v4.is_none() && socket.v6.is_none() {
                     return Err(SocketError::CannotBind);
@@ -296,6 +304,10 @@ impl Sockets {
                     .then(|| socket_v6().map(Arc::new))
                     .transpose()?,
                 interface_sockets_v4: interface_sockets_v4.clone(),
+                #[cfg(test)]
+                refreshes_v4: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                #[cfg(test)]
+                refreshes_v6: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             },
         };
         for addr in sockets.get_all_interface_addresses_v4() {
@@ -320,6 +332,8 @@ impl Sockets {
             v4: v4.map(Arc::new),
             v6: v6.map(Arc::new),
             interface_sockets_v4: Arc::new(RwLock::new(interface_sockets_v4)),
+            refreshes_v4: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            refreshes_v6: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         for addr in sockets.get_all_interface_addresses_v4() {
             sockets.join_group_on_main_v4(addr);
@@ -368,6 +382,14 @@ impl Sockets {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn refresh_count(&self, family: IP) -> usize {
+        match family {
+            IP::Ipv4 => self.refreshes_v4.load(std::sync::atomic::Ordering::Relaxed),
+            IP::Ipv6 => self.refreshes_v6.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
     /// Joins the multicast group again for one address family. The kernel can hold a membership
     /// that no longer receives, so the old one is left first. An error is no fault here: with no
     /// network there is nothing to join.
@@ -385,6 +407,9 @@ impl Sockets {
                 if let Some(v4) = &self.v4 {
                     let left = v4.leave_multicast_v4(MDNS_IPV4, Ipv4Addr::UNSPECIFIED);
                     let joined = v4.join_multicast_v4(MDNS_IPV4, Ipv4Addr::UNSPECIFIED);
+                    #[cfg(test)]
+                    self.refreshes_v4
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     tracing::debug!(?left, ?joined, "joined the multicast group again on IPv4");
                 }
                 for &addr in interfaces.keys() {
@@ -396,6 +421,9 @@ impl Sockets {
                 if let Some(v6) = &self.v6 {
                     let left = v6.leave_multicast_v6(&MDNS_IPV6, 0);
                     let joined = v6.join_multicast_v6(&MDNS_IPV6, 0);
+                    #[cfg(test)]
+                    self.refreshes_v6
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     tracing::debug!(?left, ?joined, "joined the multicast group again on IPv6");
                 }
             }
@@ -602,6 +630,11 @@ pub enum Mode {
 
 #[cfg(test)]
 pub(crate) fn socket_v6_for_test() -> Option<UdpSocket> {
+    socket_v6_for_test_on_port(MDNS_PORT)
+}
+
+#[cfg(test)]
+pub(crate) fn socket_v6_for_test_on_port(port: u16) -> Option<UdpSocket> {
     let ifaces = if_addrs::get_if_addrs().unwrap_or_default();
     let mut candidates = Vec::new();
     // Prefer loopback first so macOS (which has fe80::1 on lo0) stays strictly on loopback.
@@ -633,7 +666,7 @@ pub(crate) fn socket_v6_for_test() -> Option<UdpSocket> {
         #[cfg(unix)]
         let _ = socket.set_reuse_port(true);
         if socket
-            .bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, MDNS_PORT)).into())
+            .bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())
             .is_err()
         {
             continue;
