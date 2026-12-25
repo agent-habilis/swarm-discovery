@@ -517,6 +517,55 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
     use tokio::sync::mpsc;
 
+    /// A record that keeps changing faster than the announce delay must still be announced.
+    #[tokio::test]
+    async fn a_record_that_changes_rapidly_is_still_announced() {
+        let handle = Handle::current();
+        let service = format!("churn{}", std::process::id());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let loopback = vec![Ipv4Addr::LOCALHOST];
+
+        // Long cadence so neither node sends a query during the test; every packet is an announcement.
+        let _reader = Discoverer::new(service.clone(), "reader".to_owned())
+            .with_ip_class(IpClass::V4Only)
+            .with_multicast_interfaces_v4(loopback.clone())
+            .with_cadence(Duration::from_secs(60))
+            .with_callback(move |peer, record| {
+                if peer == "writer" && !record.addrs().is_empty() {
+                    tx.send(()).ok();
+                }
+            })
+            .spawn(&handle)
+            .expect("reader starts");
+
+        let writer = Discoverer::new(service, "writer".to_owned())
+            .with_ip_class(IpClass::V4Only)
+            .with_multicast_interfaces_v4(loopback)
+            .with_cadence(Duration::from_secs(60))
+            .spawn(&handle)
+            .expect("writer starts");
+
+        // Let the initial empty announcement fire while the writer has no address yet.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        writer.add(1, vec![IpAddr::from([192, 0, 2, 2])]);
+        let mut heard = false;
+        for i in 0..100u32 {
+            writer
+                .set_txt_attribute("seq".to_owned(), Some(i.to_string()))
+                .expect("valid txt");
+            if rx.try_recv().is_ok() {
+                heard = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            heard,
+            "a record updated every 5 ms was not announced within 500 ms"
+        );
+    }
+
     /// A change of the network can end the membership of a socket in the multicast group, and the socket gives no
     /// error. The node hears nothing from then on, not even its own queries.
     #[tokio::test]

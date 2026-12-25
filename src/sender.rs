@@ -46,7 +46,7 @@ pub enum MdnsMsg {
     Timeout(usize),
     SizeUpdate(usize),
     Update(guardian::Input),
-    Announce(u32),
+    Announce,
 }
 
 /// Announces the record of this node when it is new or changed. A node that only answers queries is
@@ -55,20 +55,21 @@ pub enum MdnsMsg {
 struct Announcer {
     left: u32,
     last: Option<Instant>,
-    /// The number of the announcement that is due next. A message with an older number is void.
-    due: u32,
+    /// Whether an announcement task is already scheduled to fire.
+    pending: bool,
 }
 
 impl Announcer {
     /// The record is new or changed: announce it [`ANNOUNCEMENTS`] times.
     fn restart(&mut self, me: ActoRef<MdnsMsg>) {
         self.left = ANNOUNCEMENTS;
-        self.schedule(me);
+        if !self.pending {
+            self.schedule(me);
+        }
     }
 
     fn schedule(&mut self, me: ActoRef<MdnsMsg>) {
-        self.due = self.due.wrapping_add(1);
-        let due = self.due;
+        self.pending = true;
         let since_last = self.last.map(|last| last.elapsed());
         let delay = since_last
             .map_or(Duration::ZERO, |since| {
@@ -77,18 +78,20 @@ impl Announcer {
             .max(ANNOUNCE_DELAY);
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            me.send(MdnsMsg::Announce(due));
+            while !me.send(MdnsMsg::Announce) && !me.is_gone() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         });
     }
 
     async fn announce(
         &mut self,
-        due: u32,
         response: Option<&Message>,
         sockets: &Sockets,
         me: ActoRef<MdnsMsg>,
     ) {
-        let Some(response) = response.filter(|_| due == self.due && self.left > 0) else {
+        self.pending = false;
+        let Some(response) = response.filter(|_| self.left > 0) else {
             return;
         };
         sockets.send_msg(response, Mode::Any).await;
@@ -178,11 +181,9 @@ pub async fn sender(
                         response = update_response(&mut discoverer, &service_name, msg);
                         announcer.restart(ctx.me());
                     }
-                    MdnsMsg::Announce(due) => {
+                    MdnsMsg::Announce => {
                         let me = ctx.me();
-                        announcer
-                            .announce(due, response.as_ref(), &sockets, me)
-                            .await;
+                        announcer.announce(response.as_ref(), &sockets, me).await;
                     }
                 }
             } else {
@@ -243,11 +244,9 @@ pub async fn sender(
                         response = update_response(&mut discoverer, &service_name, msg);
                         announcer.restart(ctx.me());
                     }
-                    MdnsMsg::Announce(due) => {
+                    MdnsMsg::Announce => {
                         let me = ctx.me();
-                        announcer
-                            .announce(due, response.as_ref(), &sockets, me)
-                            .await;
+                        announcer.announce(response.as_ref(), &sockets, me).await;
                     }
                     MdnsMsg::QueryV4 | MdnsMsg::QueryV6 => heard = true,
                     MdnsMsg::Timeout(_) => {}
