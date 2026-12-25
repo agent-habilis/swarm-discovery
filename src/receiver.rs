@@ -1,4 +1,4 @@
-use crate::{sender::MdnsMsg, Peer, TxtData};
+use crate::{sender::MdnsMsg, socket::IP, Peer, TxtData};
 use acto::{ActoCell, ActoRef, ActoRuntime};
 use hickory_proto::{
     op::Message,
@@ -20,6 +20,7 @@ pub async fn receiver(
     _ctx: ActoCell<(), impl ActoRuntime>,
     service_name: Name,
     socket: Arc<UdpSocket>,
+    family: IP,
     target: ActoRef<MdnsMsg>,
 ) -> Result<(), ReceiverError> {
     let mut buf = [0; 1472];
@@ -30,13 +31,13 @@ pub async fn receiver(
             .map_err(ReceiverError::from)?;
         let msg = &buf[..len];
         tracing::trace!("received {} bytes from {}", len, addr);
-        if let Some(msg) = handle_msg(msg, &service_name, addr.ip()) {
+        if let Some(msg) = handle_msg(msg, &service_name, family) {
             target.send(msg);
         }
     }
 }
 
-fn handle_msg(buf: &[u8], service_name: &Name, addr: IpAddr) -> Option<MdnsMsg> {
+fn handle_msg(buf: &[u8], service_name: &Name, family: IP) -> Option<MdnsMsg> {
     let packet = match Message::from_vec(buf) {
         Ok(p) => p,
         Err(e) => {
@@ -64,9 +65,9 @@ fn handle_msg(buf: &[u8], service_name: &Name, addr: IpAddr) -> Option<MdnsMsg> 
             continue;
         }
         tracing::debug!("received mDNS query for {}", question.name());
-        return Some(match addr {
-            IpAddr::V4(_) => MdnsMsg::QueryV4,
-            IpAddr::V6(_) => MdnsMsg::QueryV6,
+        return Some(match family {
+            IP::Ipv4 => MdnsMsg::QueryV4,
+            IP::Ipv6 => MdnsMsg::QueryV6,
         });
     }
 
@@ -175,5 +176,5 @@ fn handle_msg(buf: &[u8], service_name: &Name, addr: IpAddr) -> Option<MdnsMsg> 
         };
         ret.insert(peer_id, peer);
     }
-    Some(MdnsMsg::Response(ret))
+    Some(MdnsMsg::Response(family, ret))
 }

@@ -1,6 +1,6 @@
 use crate::{
     guardian,
-    socket::{Mode, Sockets},
+    socket::{Mode, Sockets, IP},
     updater, Discoverer, Peer,
 };
 use acto::{AcTokioRuntime, ActoCell, ActoInput, ActoRef};
@@ -43,11 +43,35 @@ const ANNOUNCE_DELAY: Duration = Duration::from_millis(20);
 pub enum MdnsMsg {
     QueryV4,
     QueryV6,
-    Response(BTreeMap<String, Peer>),
+    Response(IP, BTreeMap<String, Peer>),
     Timeout(usize),
     SizeUpdate(usize),
     Update(guardian::Input),
     Announce,
+}
+
+/// Tracks consecutive outgoing queries sent on one address family with nothing heard back on it.
+#[derive(Default)]
+struct FamilyHealth {
+    unheard_queries: u32,
+}
+
+impl FamilyHealth {
+    fn heard(&mut self) {
+        self.unheard_queries = 0;
+    }
+
+    fn query_sent(&mut self) {
+        self.unheard_queries = self.unheard_queries.saturating_add(1);
+    }
+
+    fn is_deaf(&self) -> bool {
+        self.unheard_queries >= DEAF_QUERIES
+    }
+
+    fn reset(&mut self) {
+        self.unheard_queries = 0;
+    }
 }
 
 /// Announces the record of this node when it is new or changed. A node that only answers queries is
@@ -130,8 +154,8 @@ pub async fn sender(
     let mut announcer = Announcer::default();
     announcer.restart(ctx.me());
     let mut last_answer = Instant::now();
-    let mut heard = true;
-    let mut unheard_queries = 0;
+    let mut health_v4 = FamilyHealth::default();
+    let mut health_v6 = FamilyHealth::default();
 
     loop {
         let me = ctx.me();
@@ -150,28 +174,38 @@ pub async fn sender(
             if let ActoInput::Message(msg) = ctx.recv().await {
                 match msg {
                     MdnsMsg::QueryV4 => {
-                        heard = true;
+                        health_v4.heard();
                         timeout.abort();
                         break Mode::V4;
                     }
                     MdnsMsg::QueryV6 => {
-                        heard = true;
+                        health_v6.heard();
                         timeout.abort();
                         break Mode::V6;
                     }
-                    MdnsMsg::Response(resp) => {
-                        heard = true;
+                    MdnsMsg::Response(family, resp) => {
+                        match family {
+                            IP::Ipv4 => health_v4.heard(),
+                            IP::Ipv6 => health_v6.heard(),
+                        }
                         updater.send(updater::Input::Peers(resp));
                     }
                     MdnsMsg::Timeout(count) if count == timeout_count => {
-                        unheard_queries = if heard { 0 } else { unheard_queries + 1 };
-                        heard = false;
-                        if unheard_queries >= DEAF_QUERIES {
-                            unheard_queries = 0;
-                            sockets.join_again();
-                            announcer.restart(ctx.me());
+                        if health_v4.is_deaf() {
+                            health_v4.reset();
+                            sockets.join_again(IP::Ipv4);
                         }
-                        sockets.send_msg(&query, Mode::Any).await;
+                        if health_v6.is_deaf() {
+                            health_v6.reset();
+                            sockets.join_again(IP::Ipv6);
+                        }
+                        let sent = sockets.send_msg(&query, Mode::Any).await;
+                        if sent.v4 {
+                            health_v4.query_sent();
+                        }
+                        if sent.v6 {
+                            health_v6.query_sent();
+                        }
                         break Mode::Any;
                     }
                     MdnsMsg::Timeout(_) => {}
@@ -219,8 +253,11 @@ pub async fn sender(
         loop {
             if let ActoInput::Message(msg) = ctx.recv().await {
                 match msg {
-                    MdnsMsg::Response(resp) => {
-                        heard = true;
+                    MdnsMsg::Response(family, resp) => {
+                        match family {
+                            IP::Ipv4 => health_v4.heard(),
+                            IP::Ipv6 => health_v6.heard(),
+                        }
                         response_count += resp.len() as u32;
                         updater.send(updater::Input::Peers(resp));
                         if response_count >= cutoff
@@ -249,7 +286,8 @@ pub async fn sender(
                         let me = ctx.me();
                         announcer.announce(response.as_ref(), &sockets, me).await;
                     }
-                    MdnsMsg::QueryV4 | MdnsMsg::QueryV6 => heard = true,
+                    MdnsMsg::QueryV4 => health_v4.heard(),
+                    MdnsMsg::QueryV6 => health_v6.heard(),
                     MdnsMsg::Timeout(_) => {}
                 }
             }

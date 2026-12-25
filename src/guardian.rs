@@ -1,7 +1,7 @@
 use crate::{
     receiver::{receiver, ReceiverError},
     sender::{self, sender},
-    socket::Sockets,
+    socket::{Sockets, IP},
     updater::updater,
     Discoverer,
 };
@@ -47,7 +47,7 @@ pub async fn guardian(
         let service_name = service_name.clone();
         let snd_ref = snd_ref.clone();
         ctx.spawn_supervised("receiver_v4", move |ctx| {
-            receiver(ctx, service_name, v4, snd_ref)
+            receiver(ctx, service_name, v4, IP::Ipv4, snd_ref)
         });
     }
 
@@ -55,7 +55,7 @@ pub async fn guardian(
         let service_name = service_name.clone();
         let snd_ref = snd_ref.clone();
         ctx.spawn_supervised("receiver_v6", move |ctx| {
-            receiver(ctx, service_name, v6, snd_ref)
+            receiver(ctx, service_name, v6, IP::Ipv6, snd_ref)
         });
     }
 
@@ -71,7 +71,7 @@ pub async fn guardian(
             let addr_str = addr.to_string();
             let receiver_ref = ctx
                 .spawn_supervised(&format!("receiver_interface_{}", addr_str), move |ctx| {
-                    receiver(ctx, service_name, socket, snd_ref)
+                    receiver(ctx, service_name, socket, IP::Ipv4, snd_ref)
                 });
             interface_receivers.insert(IpAddr::V4(addr), receiver_ref);
             tracing::info!("Started receiver for initial interface {}", addr);
@@ -108,7 +108,9 @@ pub async fn guardian(
                                 let addr_str = addr.to_string();
                                 let receiver_ref = ctx.spawn_supervised(
                                     &format!("receiver_interface_{}", addr_str),
-                                    move |ctx| receiver(ctx, service_name, socket, snd_ref),
+                                    move |ctx| {
+                                        receiver(ctx, service_name, socket, IP::Ipv4, snd_ref)
+                                    },
                                 );
                                 interface_receivers.insert(*addr, receiver_ref);
                                 tracing::info!("Started receiver for interface {}", addr);

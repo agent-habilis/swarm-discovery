@@ -13,11 +13,17 @@ pub const MDNS_PORT: u16 = 5353;
 pub const MDNS_IPV4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 pub const MDNS_IPV6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum IP {
     Ipv4,
     Ipv6,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sent {
+    pub v4: bool,
+    pub v6: bool,
 }
 
 impl std::fmt::Display for IP {
@@ -298,6 +304,29 @@ impl Sockets {
         Ok(sockets)
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_test(
+        v4: Option<UdpSocket>,
+        v6: Option<UdpSocket>,
+        multicast_interfaces: Vec<Ipv4Addr>,
+    ) -> Self {
+        let mut interface_sockets_v4 = HashMap::new();
+        for addr in &multicast_interfaces {
+            if let Ok(socket) = socket_v4(Some(*addr)) {
+                interface_sockets_v4.insert(*addr, Arc::new(socket));
+            }
+        }
+        let sockets = Self {
+            v4: v4.map(Arc::new),
+            v6: v6.map(Arc::new),
+            interface_sockets_v4: Arc::new(RwLock::new(interface_sockets_v4)),
+        };
+        for addr in sockets.get_all_interface_addresses_v4() {
+            sockets.join_group_on_main_v4(addr);
+        }
+        sockets
+    }
+
     pub fn v4(&self) -> Option<Arc<UdpSocket>> {
         self.v4.as_ref().map(Arc::clone)
     }
@@ -339,22 +368,34 @@ impl Sockets {
         }
     }
 
-    /// Joins the multicast group again on each interface. The kernel can hold a membership that no longer
-    /// receives, so the old one is left first. An error is no fault here: with no network there is nothing to join.
-    pub fn join_again(&self) {
-        if let Some(v4) = &self.v4 {
-            let left = v4.leave_multicast_v4(MDNS_IPV4, Ipv4Addr::UNSPECIFIED);
-            let joined = v4.join_multicast_v4(MDNS_IPV4, Ipv4Addr::UNSPECIFIED);
-            tracing::debug!(?left, ?joined, "joined the multicast group again on IPv4");
-        }
-        for addr in self.get_all_interface_addresses_v4() {
-            self.leave_group_on_main_v4(addr);
-            self.join_group_on_main_v4(addr);
-        }
-        if let Some(v6) = &self.v6 {
-            let left = v6.leave_multicast_v6(&MDNS_IPV6, 0);
-            let joined = v6.join_multicast_v6(&MDNS_IPV6, 0);
-            tracing::debug!(?left, ?joined, "joined the multicast group again on IPv6");
+    /// Joins the multicast group again for one address family. The kernel can hold a membership
+    /// that no longer receives, so the old one is left first. An error is no fault here: with no
+    /// network there is nothing to join.
+    ///
+    /// Limit: when named IPv4 interfaces are configured, a failed join on one interface is not
+    /// retried as long as another IPv4 interface still receives traffic; the application manages
+    /// named interfaces through [`crate::DropGuard::add_interface_v4`] and
+    /// [`crate::DropGuard::remove_interface_v4`].
+    pub fn join_again(&self, family: IP) {
+        match family {
+            IP::Ipv4 => {
+                if let Some(v4) = &self.v4 {
+                    let left = v4.leave_multicast_v4(MDNS_IPV4, Ipv4Addr::UNSPECIFIED);
+                    let joined = v4.join_multicast_v4(MDNS_IPV4, Ipv4Addr::UNSPECIFIED);
+                    tracing::debug!(?left, ?joined, "joined the multicast group again on IPv4");
+                }
+                for addr in self.get_all_interface_addresses_v4() {
+                    self.leave_group_on_main_v4(addr);
+                    self.join_group_on_main_v4(addr);
+                }
+            }
+            IP::Ipv6 => {
+                if let Some(v6) = &self.v6 {
+                    let left = v6.leave_multicast_v6(&MDNS_IPV6, 0);
+                    let joined = v6.join_multicast_v6(&MDNS_IPV6, 0);
+                    tracing::debug!(?left, ?joined, "joined the multicast group again on IPv6");
+                }
+            }
         }
     }
 
@@ -420,12 +461,12 @@ impl Sockets {
         interfaces.keys().copied().collect()
     }
 
-    pub async fn send_msg(&self, msg: &Message, mode: Mode) {
+    pub async fn send_msg(&self, msg: &Message, mode: Mode) -> Sent {
         let bytes = match msg.to_vec() {
             Ok(b) => b,
             Err(e) => {
                 tracing::warn!("error serializing mDNS: {}", e);
-                return;
+                return Sent::default();
             }
         };
 
@@ -438,13 +479,18 @@ impl Sockets {
                 "Using multi-interface mode for IPv4 sending, {} interfaces available",
                 self.interface_sockets_v4.read().unwrap().len()
             );
-            self.send_msg_multi_interface_v4(&bytes, msg).await;
+            let v4 = self.send_msg_multi_interface_v4(&bytes, msg).await;
+            let mut v6 = false;
 
             // If mode is Any, also send on IPv6 if available
             if matches!(mode, Mode::Any) {
-                if let Some(v6) = &self.v6 {
-                    if let Err(e) = v6.send_to(&bytes, (MDNS_IPV6, MDNS_PORT)).await {
-                        tracing::warn!("error sending mDNS on IPv6: {}", e);
+                if let Some(v6_sock) = &self.v6 {
+                    if let Err(e) = v6_sock.send_to(&bytes, (MDNS_IPV6, MDNS_PORT)).await {
+                        if v4 {
+                            tracing::debug!("error sending mDNS on IPv6: {}", e);
+                        } else {
+                            tracing::warn!("error sending mDNS on IPv6: {}", e);
+                        }
                     } else {
                         tracing::debug!(
                             q = msg.queries.len(),
@@ -453,24 +499,38 @@ impl Sockets {
                             "sent {} bytes on IPv6",
                             bytes.len()
                         );
+                        v6 = true;
                     }
                 }
             }
+            Sent { v4, v6 }
         } else {
             // Single interface mode or IPv6-only
-            let (socket, addr) = match mode {
-                Mode::V4 => (self.v4.as_ref().unwrap(), IpAddr::from(MDNS_IPV4)),
-                Mode::V6 => (self.v6.as_ref().unwrap(), IpAddr::from(MDNS_IPV6)),
+            let target = match mode {
+                Mode::V4 => self
+                    .v4
+                    .as_ref()
+                    .map(|sock| (sock, IpAddr::from(MDNS_IPV4), IP::Ipv4)),
+                Mode::V6 => self
+                    .v6
+                    .as_ref()
+                    .map(|sock| (sock, IpAddr::from(MDNS_IPV6), IP::Ipv6)),
                 Mode::Any => {
                     if let Some(v4) = &self.v4 {
-                        (v4, IpAddr::from(MDNS_IPV4))
+                        Some((v4, IpAddr::from(MDNS_IPV4), IP::Ipv4))
                     } else {
-                        (self.v6.as_ref().unwrap(), IpAddr::from(MDNS_IPV6))
+                        self.v6
+                            .as_ref()
+                            .map(|v6| (v6, IpAddr::from(MDNS_IPV6), IP::Ipv6))
                     }
                 }
             };
+            let Some((socket, addr, family)) = target else {
+                return Sent::default();
+            };
             if let Err(e) = socket.send_to(&bytes, (addr, MDNS_PORT)).await {
                 tracing::warn!("error sending mDNS: {}", e);
+                Sent::default()
             } else {
                 tracing::debug!(
                     q = msg.queries.len(),
@@ -479,11 +539,21 @@ impl Sockets {
                     "sent {} bytes",
                     bytes.len()
                 );
+                match family {
+                    IP::Ipv4 => Sent {
+                        v4: true,
+                        v6: false,
+                    },
+                    IP::Ipv6 => Sent {
+                        v4: false,
+                        v6: true,
+                    },
+                }
             }
         }
     }
 
-    async fn send_msg_multi_interface_v4(&self, bytes: &[u8], msg: &Message) {
+    async fn send_msg_multi_interface_v4(&self, bytes: &[u8], msg: &Message) -> bool {
         let mut sent_count = 0;
 
         // Send on all IPv4 interface-specific sockets
@@ -507,6 +577,7 @@ impl Sockets {
         if sent_count == 0 {
             tracing::error!("failed to send mDNS on any IPv4 interface in multi-interface mode");
         }
+        sent_count > 0
     }
 }
 
@@ -515,4 +586,68 @@ pub enum Mode {
     V4,
     V6,
     Any,
+}
+
+#[cfg(test)]
+pub(crate) fn socket_v6_for_test() -> UdpSocket {
+    let ifaces = if_addrs::get_if_addrs().expect("list interfaces");
+    let mut candidates = Vec::new();
+    // Prefer loopback first so macOS (which has fe80::1 on lo0) stays strictly on loopback.
+    // On Linux, lo has no link-local IPv6 or ff00::/8 route, so the probe below skips lo and
+    // picks an operational interface that can join and route ff02::fb.
+    for iface in ifaces.iter().filter(|i| i.is_loopback()) {
+        if let Some(idx) = iface.index {
+            if !candidates.contains(&idx) {
+                candidates.push(idx);
+            }
+        }
+    }
+    for iface in ifaces.iter().filter(|i| i.is_oper_up()) {
+        if let Some(idx) = iface.index {
+            if !candidates.contains(&idx) {
+                candidates.push(idx);
+            }
+        }
+    }
+    candidates.push(0);
+
+    for idx in candidates {
+        let Ok(socket) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) else {
+            continue;
+        };
+        if socket.set_reuse_address(true).is_err() {
+            continue;
+        }
+        #[cfg(unix)]
+        let _ = socket.set_reuse_port(true);
+        if socket
+            .bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, MDNS_PORT)).into())
+            .is_err()
+        {
+            continue;
+        }
+        if socket.set_multicast_loop_v6(true).is_err() {
+            continue;
+        }
+        if socket.set_multicast_if_v6(idx).is_err() {
+            continue;
+        }
+        if socket.join_multicast_v6(&MDNS_IPV6, idx).is_err() {
+            continue;
+        }
+        // Probe kernel routing to ff02::fb without sending a packet on the wire.
+        let Ok(probe) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) else {
+            continue;
+        };
+        if probe.set_multicast_if_v6(idx).is_err() {
+            continue;
+        }
+        let target = std::net::SocketAddrV6::new(MDNS_IPV6, MDNS_PORT, 0, idx);
+        if probe.connect(&target.into()).is_err() {
+            continue;
+        }
+        socket.set_nonblocking(true).expect("nonblocking");
+        return UdpSocket::from_std(std::net::UdpSocket::from(socket)).expect("tokio v6 socket");
+    }
+    panic!("no IPv6 interface can join and route ff02::fb multicast");
 }
