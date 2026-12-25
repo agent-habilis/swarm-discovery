@@ -531,14 +531,19 @@ mod tests {
     /// announce on IPv6 as well as IPv4.
     #[tokio::test]
     async fn an_announcement_reaches_ipv6_when_both_families_are_open() {
+        let (Some(reader_v6), Some(writer_v6)) =
+            (socket::socket_v6_for_test(), socket::socket_v6_for_test())
+        else {
+            eprintln!("skipping test: no IPv6 multicast interface available");
+            return;
+        };
         let handle = Handle::current();
         let service = format!("annv6{}", std::process::id());
         let service_name =
             Name::from_str(&format!("_{service}._udp.local.")).expect("a service name");
         let (tx, mut rx) = mpsc::unbounded_channel();
 
-        let reader_sockets =
-            Sockets::from_parts_for_test(None, Some(socket::socket_v6_for_test()), Vec::new());
+        let reader_sockets = Sockets::from_parts_for_test(None, Some(reader_v6), Vec::new());
         let _reader = Discoverer::new(service.clone(), "reader".to_owned())
             .with_cadence(Duration::from_secs(60))
             .with_callback(move |peer, record| {
@@ -550,7 +555,7 @@ mod tests {
 
         let writer_sockets = Sockets::from_parts_for_test(
             Some(socket::socket_v4(None).expect("v4 socket")),
-            Some(socket::socket_v6_for_test()),
+            Some(writer_v6),
             Vec::new(),
         );
         let _writer = Discoverer::new(service, "writer".to_owned())
@@ -616,6 +621,12 @@ mod tests {
     /// Traffic on IPv6 must not hide that IPv4 lost its multicast group membership.
     #[tokio::test]
     async fn a_node_that_lost_ipv4_hears_again_despite_ipv6_traffic() {
+        let (Some(reader_v6), Some(peer_v6)) =
+            (socket::socket_v6_for_test(), socket::socket_v6_for_test())
+        else {
+            eprintln!("skipping test: no IPv6 multicast interface available");
+            return;
+        };
         let handle = Handle::current();
         let service = format!("v4deaf{}", std::process::id());
         let service_name =
@@ -623,7 +634,7 @@ mod tests {
         let (sender, mut heard) = mpsc::unbounded_channel();
         let sockets = Sockets::from_parts_for_test(
             Some(socket::socket_v4(None).expect("v4 socket")),
-            Some(socket::socket_v6_for_test()),
+            Some(reader_v6),
             Vec::new(),
         );
         let _reader = Discoverer::new_interactive(service.clone(), "reader".to_owned())
@@ -639,8 +650,7 @@ mod tests {
             .leave_multicast_v4(socket::MDNS_IPV4, Ipv4Addr::UNSPECIFIED)
             .expect("reader leaves IPv4 group");
 
-        let v6_sockets =
-            Sockets::from_parts_for_test(None, Some(socket::socket_v6_for_test()), Vec::new());
+        let v6_sockets = Sockets::from_parts_for_test(None, Some(peer_v6), Vec::new());
         let _v6_peer = Discoverer::new_interactive(service.clone(), "v6peer".to_owned())
             .with_cadence(Duration::from_millis(1000))
             .with_addrs(1, [IpAddr::from(Ipv6Addr::LOCALHOST)])
@@ -681,6 +691,10 @@ mod tests {
             rr::{rdata, RData, Record},
         };
 
+        let Some(v6) = socket::socket_v6_for_test() else {
+            eprintln!("skipping test: no IPv6 multicast interface available");
+            return;
+        };
         let handle = Handle::current();
         let service = format!("silentfam{}", std::process::id());
         let service_name =
@@ -735,7 +749,6 @@ mod tests {
             }
         });
 
-        let v6 = socket::socket_v6_for_test();
         v6.set_multicast_loop_v6(false)
             .expect("disable IPv6 multicast loop");
         let writer_sockets = Sockets::from_parts_for_test(

@@ -601,8 +601,8 @@ pub enum Mode {
 }
 
 #[cfg(test)]
-pub(crate) fn socket_v6_for_test() -> UdpSocket {
-    let ifaces = if_addrs::get_if_addrs().expect("list interfaces");
+pub(crate) fn socket_v6_for_test() -> Option<UdpSocket> {
+    let ifaces = if_addrs::get_if_addrs().unwrap_or_default();
     let mut candidates = Vec::new();
     // Prefer loopback first so macOS (which has fe80::1 on lo0) stays strictly on loopback.
     // On Linux, lo has no link-local IPv6 or ff00::/8 route, so the probe below skips lo and
@@ -658,10 +658,14 @@ pub(crate) fn socket_v6_for_test() -> UdpSocket {
         if probe.connect(&target.into()).is_err() {
             continue;
         }
-        socket.set_nonblocking(true).expect("nonblocking");
-        return UdpSocket::from_std(std::net::UdpSocket::from(socket)).expect("tokio v6 socket");
+        if socket.set_nonblocking(true).is_err() {
+            continue;
+        }
+        if let Ok(udp) = UdpSocket::from_std(std::net::UdpSocket::from(socket)) {
+            return Some(udp);
+        }
     }
-    panic!("no IPv6 interface can join and route ff02::fb multicast");
+    None
 }
 
 #[cfg(test)]
