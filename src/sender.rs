@@ -33,9 +33,18 @@ const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(1);
 /// the rules, for example a node that hears nothing and so never stays silent.
 const SILENT_PERIODS: u32 = 2;
 
-/// A node hears its own queries. After so many queries in a row with nothing heard, it is no longer in the
-/// multicast group: a change of the network ends the membership, and the socket gives no error.
-const DEAF_QUERIES: u32 = 3;
+/// A node hears its own probes. After so many probes in a row with nothing heard on an address
+/// family, it is no longer in that multicast group: a change of the network ends the membership,
+/// and the socket gives no error.
+const DEAF_PROBES: u32 = 3;
+
+/// Number of query rounds of silence on an address family before sending a membership probe.
+const PROBE_INTERVAL_ROUNDS: u32 = 5;
+
+/// Upper bound on the backoff interval between probe cycles when a family stays deaf while sends
+/// succeed. Keeps steady-state traffic low (~7.4 probes/min at 0.7 s cadence) while bounding
+/// recovery delay to ~32 s if a silent blackhole outage clears.
+const MAX_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Several changes of a record that come together are announced once.
 const ANNOUNCE_DELAY: Duration = Duration::from_millis(20);
@@ -44,33 +53,212 @@ pub enum MdnsMsg {
     QueryV4,
     QueryV6,
     Response(IP, BTreeMap<String, Peer>),
+    Probe(IP),
     Timeout(usize),
     SizeUpdate(usize),
     Update(guardian::Input),
     Announce,
 }
 
-/// Tracks consecutive outgoing queries sent on one address family with nothing heard back on it.
-#[derive(Default)]
+/// Tracks multicast health and probe backoff on one address family.
 struct FamilyHealth {
-    unheard_queries: u32,
+    unheard_probes: u32,
+    failed_refreshes: u32,
+    last_activity: Instant,
 }
 
 impl FamilyHealth {
-    fn heard(&mut self) {
-        self.unheard_queries = 0;
+    fn new() -> Self {
+        Self {
+            unheard_probes: 0,
+            failed_refreshes: 0,
+            last_activity: Instant::now(),
+        }
     }
 
-    fn query_sent(&mut self) {
-        self.unheard_queries = self.unheard_queries.saturating_add(1);
+    fn heard(&mut self) {
+        self.unheard_probes = 0;
+        self.failed_refreshes = 0;
+        self.last_activity = Instant::now();
+    }
+
+    fn probe_sent(&mut self) {
+        self.unheard_probes = self.unheard_probes.saturating_add(1);
     }
 
     fn is_deaf(&self) -> bool {
-        self.unheard_queries >= DEAF_QUERIES
+        self.unheard_probes >= DEAF_PROBES
     }
 
-    fn reset(&mut self) {
-        self.unheard_queries = 0;
+    fn refreshed(&mut self) {
+        self.unheard_probes = 0;
+        self.failed_refreshes = self.failed_refreshes.saturating_add(1);
+        self.last_activity = Instant::now();
+    }
+
+    /// A send failure puts no packet on the wire, so it clears the unheard-probe count and
+    /// restarts the quiet wait without growing backoff.
+    fn send_failed(&mut self) {
+        self.unheard_probes = 0;
+        self.last_activity = Instant::now();
+    }
+
+    fn probe_interval(&self, base: Duration) -> Duration {
+        let cap = MAX_PROBE_INTERVAL.max(base);
+        let shift = self.failed_refreshes.min(16);
+        base.saturating_mul(1u32 << shift).min(cap)
+    }
+}
+
+/// Monitors one address family by sending a no-answer probe when the family has been silent for
+/// [`PROBE_INTERVAL_ROUNDS`] rounds, refreshing the multicast group after [`DEAF_PROBES`] unheard
+/// probes each wait one round without reply, and backing off exponentially if the family remains
+/// deaf while sends succeed.
+struct FamilyProber {
+    family: IP,
+    tau: Duration,
+    health: FamilyHealth,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for FamilyProber {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl FamilyProber {
+    fn new(family: IP, tau: Duration, me: ActoRef<MdnsMsg>) -> Self {
+        let mut prober = Self {
+            family,
+            tau,
+            health: FamilyHealth::new(),
+            task: None,
+        };
+        let delay = prober.quiet_wait_with_jitter(Duration::ZERO);
+        prober.schedule(me, delay);
+        prober
+    }
+
+    fn heard(&mut self, me: ActoRef<MdnsMsg>) {
+        let was_backed_off = self.health.failed_refreshes > 0;
+        self.health.heard();
+        if was_backed_off {
+            let delay = self.quiet_wait_with_jitter(Duration::ZERO);
+            self.schedule(me, delay);
+        }
+    }
+
+    fn base_interval(&self) -> Duration {
+        self.tau.saturating_mul(PROBE_INTERVAL_ROUNDS)
+    }
+
+    fn quiet_wait_with_jitter(&self, elapsed: Duration) -> Duration {
+        let interval = self.health.probe_interval(self.base_interval());
+        let remaining = interval.saturating_sub(elapsed);
+        let jitter = self.tau / 1_000_000 * rng().random_range(0..1_000_000u32);
+        remaining.saturating_add(jitter)
+    }
+
+    fn schedule(&mut self, me: ActoRef<MdnsMsg>, delay: Duration) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        let family = self.family;
+        self.task = Some(tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            while !me.send(MdnsMsg::Probe(family)) && !me.is_gone() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }));
+    }
+
+    async fn on_tick(&mut self, probe: &Message, sockets: &Sockets, me: ActoRef<MdnsMsg>) {
+        if self.health.is_deaf() {
+            sockets.join_again(self.family);
+            if sockets.send_probe(probe, self.family).await {
+                self.health.refreshed();
+            } else {
+                self.health.send_failed();
+            }
+            let delay = self.quiet_wait_with_jitter(Duration::ZERO);
+            self.schedule(me, delay);
+            return;
+        }
+
+        if self.health.unheard_probes == 0 {
+            let elapsed = self.health.last_activity.elapsed();
+            let interval = self.health.probe_interval(self.base_interval());
+            if elapsed < interval {
+                let delay = self.quiet_wait_with_jitter(elapsed);
+                self.schedule(me, delay);
+                return;
+            }
+        }
+
+        if !sockets.send_probe(probe, self.family).await {
+            self.health.send_failed();
+            let delay = self.quiet_wait_with_jitter(Duration::ZERO);
+            self.schedule(me, delay);
+            return;
+        }
+
+        self.health.probe_sent();
+        self.schedule(me, self.tau);
+    }
+}
+
+struct Probers {
+    v4: Option<FamilyProber>,
+    v6: Option<FamilyProber>,
+}
+
+impl Probers {
+    fn new(sockets: &Sockets, tau: Duration, me: ActoRef<MdnsMsg>) -> Self {
+        Self {
+            v4: sockets
+                .v4()
+                .map(|_| FamilyProber::new(IP::Ipv4, tau, me.clone())),
+            v6: sockets.v6().map(|_| FamilyProber::new(IP::Ipv6, tau, me)),
+        }
+    }
+
+    fn heard(&mut self, family: IP, me: ActoRef<MdnsMsg>) {
+        match family {
+            IP::Ipv4 => {
+                if let Some(p) = &mut self.v4 {
+                    p.heard(me);
+                }
+            }
+            IP::Ipv6 => {
+                if let Some(p) = &mut self.v6 {
+                    p.heard(me);
+                }
+            }
+        }
+    }
+
+    async fn on_tick(
+        &mut self,
+        family: IP,
+        probe: &Message,
+        sockets: &Sockets,
+        me: ActoRef<MdnsMsg>,
+    ) {
+        match family {
+            IP::Ipv4 => {
+                if let Some(p) = &mut self.v4 {
+                    p.on_tick(probe, sockets, me).await;
+                }
+            }
+            IP::Ipv6 => {
+                if let Some(p) = &mut self.v6 {
+                    p.on_tick(probe, sockets, me).await;
+                }
+            }
+        }
     }
 }
 
@@ -140,6 +328,7 @@ pub async fn sender(
     let cutoff = ((tau.as_secs_f32() * phi).ceil() as u32).max(1);
 
     let query = make_query(&service_name);
+    let probe = make_probe(&service_name);
     let mut response = make_response(&discoverer, &service_name);
 
     let mut timeout_count = 0;
@@ -154,8 +343,7 @@ pub async fn sender(
     let mut announcer = Announcer::default();
     announcer.restart(ctx.me());
     let mut last_answer = Instant::now();
-    let mut health_v4 = FamilyHealth::default();
-    let mut health_v6 = FamilyHealth::default();
+    let mut probers = Probers::new(&sockets, tau, ctx.me());
 
     loop {
         let me = ctx.me();
@@ -174,38 +362,26 @@ pub async fn sender(
             if let ActoInput::Message(msg) = ctx.recv().await {
                 match msg {
                     MdnsMsg::QueryV4 => {
-                        health_v4.heard();
+                        probers.heard(IP::Ipv4, ctx.me());
                         timeout.abort();
                         break Mode::V4;
                     }
                     MdnsMsg::QueryV6 => {
-                        health_v6.heard();
+                        probers.heard(IP::Ipv6, ctx.me());
                         timeout.abort();
                         break Mode::V6;
                     }
                     MdnsMsg::Response(family, resp) => {
-                        match family {
-                            IP::Ipv4 => health_v4.heard(),
-                            IP::Ipv6 => health_v6.heard(),
+                        probers.heard(family, ctx.me());
+                        if !resp.is_empty() {
+                            updater.send(updater::Input::Peers(resp));
                         }
-                        updater.send(updater::Input::Peers(resp));
+                    }
+                    MdnsMsg::Probe(family) => {
+                        probers.on_tick(family, &probe, &sockets, ctx.me()).await;
                     }
                     MdnsMsg::Timeout(count) if count == timeout_count => {
-                        if health_v4.is_deaf() {
-                            health_v4.reset();
-                            sockets.join_again(IP::Ipv4);
-                        }
-                        if health_v6.is_deaf() {
-                            health_v6.reset();
-                            sockets.join_again(IP::Ipv6);
-                        }
-                        let sent = sockets.send_msg(&query, Mode::Any).await;
-                        if sent.v4 {
-                            health_v4.query_sent();
-                        }
-                        if sent.v6 {
-                            health_v6.query_sent();
-                        }
+                        sockets.send_msg(&query, Mode::Any).await;
                         break Mode::Any;
                     }
                     MdnsMsg::Timeout(_) => {}
@@ -254,18 +430,20 @@ pub async fn sender(
             if let ActoInput::Message(msg) = ctx.recv().await {
                 match msg {
                     MdnsMsg::Response(family, resp) => {
-                        match family {
-                            IP::Ipv4 => health_v4.heard(),
-                            IP::Ipv6 => health_v6.heard(),
+                        probers.heard(family, ctx.me());
+                        if !resp.is_empty() {
+                            response_count += resp.len() as u32;
+                            updater.send(updater::Input::Peers(resp));
+                            if response_count >= cutoff
+                                && last_answer.elapsed() < silence_limit(tau, cutoff, swarm_size)
+                            {
+                                timeout.abort();
+                                break;
+                            }
                         }
-                        response_count += resp.len() as u32;
-                        updater.send(updater::Input::Peers(resp));
-                        if response_count >= cutoff
-                            && last_answer.elapsed() < silence_limit(tau, cutoff, swarm_size)
-                        {
-                            timeout.abort();
-                            break;
-                        }
+                    }
+                    MdnsMsg::Probe(family) => {
+                        probers.on_tick(family, &probe, &sockets, ctx.me()).await;
                     }
                     MdnsMsg::Timeout(count) if count == timeout_count => {
                         if let Some(response) = &response {
@@ -286,8 +464,8 @@ pub async fn sender(
                         let me = ctx.me();
                         announcer.announce(response.as_ref(), &sockets, me).await;
                     }
-                    MdnsMsg::QueryV4 => health_v4.heard(),
-                    MdnsMsg::QueryV6 => health_v6.heard(),
+                    MdnsMsg::QueryV4 => probers.heard(IP::Ipv4, ctx.me()),
+                    MdnsMsg::QueryV6 => probers.heard(IP::Ipv6, ctx.me()),
                     MdnsMsg::Timeout(_) => {}
                 }
             }
@@ -302,6 +480,22 @@ fn make_query(service_name: &Name) -> Message {
     let mut query = Query::new();
     query.set_query_class(DNSClass::IN);
     query.set_query_type(RecordType::PTR);
+    query.set_name(service_name.clone());
+    msg.add_query(query);
+    msg
+}
+
+/// Builds a multicast probe packet that no node of this library answers.
+///
+/// `receiver::handle_msg` only responds to `PTR` queries; any other valid mDNS packet on the
+/// group becomes an empty `MdnsMsg::Response` that marks the address family as heard. If another
+/// mDNS implementation ever replies to it, that reply is also counted as heard without starting a
+/// response round.
+pub(crate) fn make_probe(service_name: &Name) -> Message {
+    let mut msg = Message::new(0, MessageType::Query, OpCode::Query);
+    let mut query = Query::new();
+    query.set_query_class(DNSClass::IN);
+    query.set_query_type(RecordType::NULL);
     query.set_name(service_name.clone());
     msg.add_query(query);
     msg
@@ -525,5 +719,177 @@ mod tests {
             "silence_limit bounds failed:\n{}",
             failures.join("\n")
         );
+    }
+
+    #[test]
+    fn probe_backoff_doubles_after_failed_refreshes_and_resets_on_heard() {
+        let base = Duration::from_millis(3500);
+        let mut health = FamilyHealth::new();
+        assert_eq!(health.probe_interval(base), Duration::from_millis(3500));
+
+        let expected_ms = [7_000, 14_000, 28_000, 30_000];
+        for ms in expected_ms {
+            for _ in 0..DEAF_PROBES {
+                health.probe_sent();
+            }
+            assert!(health.is_deaf());
+            health.refreshed();
+            assert!(!health.is_deaf());
+            assert_eq!(health.probe_interval(base), Duration::from_millis(ms));
+        }
+
+        // Further failed refreshes stay capped without overflow.
+        for _ in 0..20 {
+            health.refreshed();
+        }
+        assert_eq!(health.probe_interval(base), MAX_PROBE_INTERVAL);
+
+        // Hearing any packet on the family resets backoff immediately.
+        health.heard();
+        assert_eq!(health.probe_interval(base), base);
+
+        // A send failure clears unheard_probes without raising backoff.
+        health.probe_sent();
+        health.send_failed();
+        assert_eq!(health.unheard_probes, 0);
+        assert_eq!(health.probe_interval(base), base);
+
+        // A base interval larger than MAX_PROBE_INTERVAL is never shrunk.
+        let large_base = Duration::from_secs(600);
+        assert_eq!(health.probe_interval(large_base), large_base);
+    }
+
+    fn spawn_probe_sink() -> (
+        acto::AcTokio,
+        ActoRef<MdnsMsg>,
+        tokio::sync::mpsc::UnboundedReceiver<IP>,
+    ) {
+        use acto::ActoRuntime;
+        let runtime = acto::AcTokio::from_handle("probe-test", tokio::runtime::Handle::current());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let actor = runtime.spawn_actor(
+            "sink",
+            move |mut ctx: ActoCell<MdnsMsg, AcTokioRuntime>| async move {
+                while let ActoInput::Message(msg) = ctx.recv().await {
+                    if let MdnsMsg::Probe(family) = msg {
+                        let _ = tx.send(family);
+                    }
+                }
+            },
+        );
+        (runtime, actor.me, rx)
+    }
+
+    #[tokio::test]
+    async fn deaf_rejoin_waits_full_tau_after_each_of_n_probes() {
+        let (_rt, me, mut rx) = spawn_probe_sink();
+        let sockets = Sockets::from_parts_for_test(
+            Some(crate::socket::socket_v4(None).expect("v4 socket")),
+            None,
+            Vec::new(),
+        );
+        let service_name = Name::from_str("_clockdeaf._udp.local.").expect("service");
+        let probe = make_probe(&service_name);
+        let tau = Duration::from_millis(100);
+        let mut prober = FamilyProber::new(IP::Ipv4, tau, me.clone());
+
+        // Wait for the initial quiet wait (5 * tau + jitter) to fire probe 1.
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("probe 1 tick")
+            .expect("sink alive");
+        assert_eq!(first, IP::Ipv4);
+        let t_probe1 = Instant::now();
+        prober.on_tick(&probe, &sockets, me.clone()).await;
+        assert_eq!(prober.health.unheard_probes, 1);
+        assert_eq!(sockets.refresh_count(IP::Ipv4), 0);
+
+        // Probes 2..=DEAF_PROBES each fire after tau without refreshing prematurely.
+        for expected in 2..=DEAF_PROBES {
+            let tick = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("probe tick")
+                .expect("sink alive");
+            assert_eq!(tick, IP::Ipv4);
+            prober.on_tick(&probe, &sockets, me.clone()).await;
+            assert_eq!(prober.health.unheard_probes, expected);
+            assert_eq!(
+                sockets.refresh_count(IP::Ipv4),
+                0,
+                "probe {expected} must wait a full tau before refresh"
+            );
+        }
+
+        // The refresh tick must not fire until a full DEAF_PROBES * tau has elapsed since probe 1.
+        let refresh_tick = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("refresh tick")
+            .expect("sink alive");
+        assert_eq!(refresh_tick, IP::Ipv4);
+        let waited = t_probe1.elapsed();
+        assert!(
+            waited >= tau * DEAF_PROBES - Duration::from_millis(10),
+            "refresh fired too early after {waited:?}, expected at least {:?}",
+            tau * DEAF_PROBES
+        );
+        prober.on_tick(&probe, &sockets, me).await;
+        assert_eq!(sockets.refresh_count(IP::Ipv4), 1);
+        assert_eq!(prober.health.unheard_probes, 0);
+    }
+
+    #[tokio::test]
+    async fn send_failures_during_outage_do_not_grow_backoff() {
+        let (_rt, me, mut rx) = spawn_probe_sink();
+        // An IPv4 socket rejects IPv6 multicast destinations on every OS, simulating an outage.
+        let failing_v6 = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind v4");
+        let sockets = Sockets::from_parts_for_test(None, Some((failing_v6, 0)), Vec::new());
+        let service_name = Name::from_str("_outage._udp.local.").expect("service");
+        let probe = make_probe(&service_name);
+        let tau = Duration::from_millis(20);
+        let mut prober = FamilyProber::new(IP::Ipv6, tau, me.clone());
+
+        // Simulate 10 consecutive failed probe cycles across a multi-minute outage.
+        for _ in 0..10 {
+            let family = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("outage check stayed within base quiet interval")
+                .expect("sink alive");
+            assert_eq!(family, IP::Ipv6);
+            prober.on_tick(&probe, &sockets, me.clone()).await;
+        }
+        assert_eq!(prober.health.failed_refreshes, 0);
+        assert_eq!(
+            prober.health.probe_interval(prober.base_interval()),
+            tau * PROBE_INTERVAL_ROUNDS
+        );
+        assert_eq!(sockets.refresh_count(IP::Ipv6), 0);
+    }
+
+    #[tokio::test]
+    async fn heard_while_backed_off_cancels_long_sleep_and_restores_base_cadence() {
+        let (_rt, me, mut rx) = spawn_probe_sink();
+        let tau = Duration::from_millis(30);
+        let mut prober = FamilyProber::new(IP::Ipv4, tau, me.clone());
+        for _ in 0..8 {
+            prober.health.refreshed();
+        }
+        assert_eq!(
+            prober.health.probe_interval(prober.base_interval()),
+            MAX_PROBE_INTERVAL
+        );
+        let long_delay = prober.quiet_wait_with_jitter(Duration::ZERO);
+        prober.schedule(me.clone(), long_delay);
+
+        // Hearing a packet while sleeping in 30 s backoff cancels the long timer immediately.
+        prober.heard(me);
+        assert_eq!(prober.health.failed_refreshes, 0);
+
+        let tick = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("heard() while backed off must cancel the 30 s timer and restore base cadence")
+            .expect("sink alive");
+        assert_eq!(tick, IP::Ipv4);
     }
 }

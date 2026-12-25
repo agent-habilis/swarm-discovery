@@ -254,6 +254,7 @@ pub fn socket_v6() -> Result<UdpSocket, SocketError> {
 pub struct Sockets {
     v4: Option<Arc<UdpSocket>>,
     v6: Option<Arc<UdpSocket>>,
+    v6_iface: u32,
     interface_sockets_v4: Arc<RwLock<HashMap<Ipv4Addr, Arc<UdpSocket>>>>,
     #[cfg(test)]
     refreshes_v4: Arc<std::sync::atomic::AtomicUsize>,
@@ -283,6 +284,7 @@ impl Sockets {
                 let socket = Self {
                     v4: socket_v4(None).ok().map(Arc::new),
                     v6: socket_v6().ok().map(Arc::new),
+                    v6_iface: 0,
                     interface_sockets_v4: interface_sockets_v4.clone(),
                     #[cfg(test)]
                     refreshes_v4: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -303,6 +305,7 @@ impl Sockets {
                     .has_v6()
                     .then(|| socket_v6().map(Arc::new))
                     .transpose()?,
+                v6_iface: 0,
                 interface_sockets_v4: interface_sockets_v4.clone(),
                 #[cfg(test)]
                 refreshes_v4: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -319,7 +322,7 @@ impl Sockets {
     #[cfg(test)]
     pub(crate) fn from_parts_for_test(
         v4: Option<UdpSocket>,
-        v6: Option<UdpSocket>,
+        v6: Option<(UdpSocket, u32)>,
         multicast_interfaces: Vec<Ipv4Addr>,
     ) -> Self {
         let mut interface_sockets_v4 = HashMap::new();
@@ -328,9 +331,14 @@ impl Sockets {
                 interface_sockets_v4.insert(*addr, Arc::new(socket));
             }
         }
+        let (v6, v6_iface) = match v6 {
+            Some((socket, iface)) => (Some(Arc::new(socket)), iface),
+            None => (None, 0),
+        };
         let sockets = Self {
             v4: v4.map(Arc::new),
-            v6: v6.map(Arc::new),
+            v6,
+            v6_iface,
             interface_sockets_v4: Arc::new(RwLock::new(interface_sockets_v4)),
             refreshes_v4: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             refreshes_v6: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -419,8 +427,8 @@ impl Sockets {
             }
             IP::Ipv6 => {
                 if let Some(v6) = &self.v6 {
-                    let left = v6.leave_multicast_v6(&MDNS_IPV6, 0);
-                    let joined = v6.join_multicast_v6(&MDNS_IPV6, 0);
+                    let left = v6.leave_multicast_v6(&MDNS_IPV6, self.v6_iface);
+                    let joined = v6.join_multicast_v6(&MDNS_IPV6, self.v6_iface);
                     #[cfg(test)]
                     self.refreshes_v6
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -542,6 +550,24 @@ impl Sockets {
         }
     }
 
+    /// Sends a multicast health probe on a single address family.
+    ///
+    /// When IPv4 is also open, IPv6 send errors are logged at debug level rather than warn so a
+    /// host without an IPv6 multicast route does not flood logs.
+    pub async fn send_probe(&self, msg: &Message, family: IP) -> bool {
+        let bytes = match msg.to_vec() {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!("error serializing mDNS: {}", e);
+                return false;
+            }
+        };
+        match family {
+            IP::Ipv4 => self.send_v4(&bytes, msg).await,
+            IP::Ipv6 => self.send_v6(&bytes, msg, self.v4.is_some()).await,
+        }
+    }
+
     async fn send_v4(&self, bytes: &[u8], msg: &Message) -> bool {
         let has_multi_v4 = !self.interface_sockets_v4.read().unwrap().is_empty();
         if has_multi_v4 {
@@ -629,12 +655,12 @@ pub enum Mode {
 }
 
 #[cfg(test)]
-pub(crate) fn socket_v6_for_test() -> Option<UdpSocket> {
+pub(crate) fn socket_v6_for_test() -> Option<(UdpSocket, u32)> {
     socket_v6_for_test_on_port(MDNS_PORT)
 }
 
 #[cfg(test)]
-pub(crate) fn socket_v6_for_test_on_port(port: u16) -> Option<UdpSocket> {
+pub(crate) fn socket_v6_for_test_on_port(port: u16) -> Option<(UdpSocket, u32)> {
     let ifaces = if_addrs::get_if_addrs().unwrap_or_default();
     let mut candidates = Vec::new();
     // Prefer loopback first so macOS (which has fe80::1 on lo0) stays strictly on loopback.
@@ -695,7 +721,7 @@ pub(crate) fn socket_v6_for_test_on_port(port: u16) -> Option<UdpSocket> {
             continue;
         }
         if let Ok(udp) = UdpSocket::from_std(std::net::UdpSocket::from(socket)) {
-            return Some(udp);
+            return Some((udp, idx));
         }
     }
     None
@@ -737,7 +763,7 @@ mod tests {
 
         let dual = Sockets::from_parts_for_test(
             Some(socket_v4(None).expect("v4 socket")),
-            Some(failing_v6_socket().await),
+            Some((failing_v6_socket().await, 0)),
             Vec::new(),
         );
         let warns = Arc::new(AtomicUsize::new(0));
@@ -755,9 +781,23 @@ mod tests {
             0,
             "secondary IPv6 send failure must not warn when IPv4 succeeded"
         );
+        let probe_warns = Arc::new(AtomicUsize::new(0));
+        let probe_sub =
+            tracing_subscriber::Registry::default().with(WarnCounter(probe_warns.clone()));
+        assert!(
+            !dual
+                .send_probe(&msg, IP::Ipv6)
+                .with_subscriber(probe_sub)
+                .await
+        );
+        assert_eq!(
+            probe_warns.load(Ordering::Relaxed),
+            0,
+            "secondary IPv6 probe failure must not warn when IPv4 is open"
+        );
 
         let v6_only =
-            Sockets::from_parts_for_test(None, Some(failing_v6_socket().await), Vec::new());
+            Sockets::from_parts_for_test(None, Some((failing_v6_socket().await, 0)), Vec::new());
         let warns_only = Arc::new(AtomicUsize::new(0));
         let sub_only =
             tracing_subscriber::Registry::default().with(WarnCounter(warns_only.clone()));
@@ -776,6 +816,20 @@ mod tests {
             warns_only.load(Ordering::Relaxed),
             1,
             "IPv6 send failure must still warn when no IPv4 send succeeded"
+        );
+        let probe_warns_only = Arc::new(AtomicUsize::new(0));
+        let probe_sub_only =
+            tracing_subscriber::Registry::default().with(WarnCounter(probe_warns_only.clone()));
+        assert!(
+            !v6_only
+                .send_probe(&msg, IP::Ipv6)
+                .with_subscriber(probe_sub_only)
+                .await
+        );
+        assert_eq!(
+            probe_warns_only.load(Ordering::Relaxed),
+            1,
+            "IPv6 probe failure must still warn when IPv4 is not open"
         );
     }
 

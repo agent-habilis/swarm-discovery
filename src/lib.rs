@@ -527,6 +527,16 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     fn disable_multicast_all_v4(_socket: &tokio::net::UdpSocket) {}
 
+    #[cfg(target_os = "linux")]
+    fn disable_multicast_all_v6(socket: &tokio::net::UdpSocket) {
+        socket2::SockRef::from(socket)
+            .set_multicast_all_v6(false)
+            .expect("disable IPV6_MULTICAST_ALL");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn disable_multicast_all_v6(_socket: &tokio::net::UdpSocket) {}
+
     /// An unsolicited announcement has no query family, so a node with both sockets open must
     /// announce on IPv6 as well as IPv4.
     #[tokio::test]
@@ -652,7 +662,7 @@ mod tests {
 
         let v6_sockets = Sockets::from_parts_for_test(None, Some(peer_v6), Vec::new());
         let _v6_peer = Discoverer::new_interactive(service.clone(), "v6peer".to_owned())
-            .with_cadence(Duration::from_millis(1000))
+            .with_cadence(Duration::from_millis(500))
             .with_addrs(1, [IpAddr::from(Ipv6Addr::LOCALHOST)])
             .start(&handle, v6_sockets, service_name);
 
@@ -682,8 +692,73 @@ mod tests {
         );
     }
 
-    /// A node whose IPv6 socket sends queries that do not loop back refreshes IPv6 every
-    /// `DEAF_QUERIES` queries; that refresh must not keep restarting unsolicited announcements.
+    /// Traffic on IPv4 must not hide that IPv6 lost its multicast group membership when default
+    /// multicast interfaces are used.
+    #[tokio::test]
+    async fn a_node_that_lost_ipv6_hears_again_despite_ipv4_traffic() {
+        let (Some((reader_v6, reader_v6_iface)), Some(writer_v6)) =
+            (socket::socket_v6_for_test(), socket::socket_v6_for_test())
+        else {
+            eprintln!("skipping test: no IPv6 multicast interface available");
+            return;
+        };
+        let handle = Handle::current();
+        let service = format!("v6deaf{}", std::process::id());
+        let service_name =
+            Name::from_str(&format!("_{service}._udp.local.")).expect("a service name");
+        let (sender, mut heard) = mpsc::unbounded_channel();
+        let sockets = Sockets::from_parts_for_test(
+            Some(socket::socket_v4(None).expect("v4 socket")),
+            Some((reader_v6, reader_v6_iface)),
+            Vec::new(),
+        );
+        let _reader = Discoverer::new_interactive(service.clone(), "reader".to_owned())
+            .with_callback(move |peer, record| {
+                if !record.addrs().is_empty() {
+                    sender.send(peer.to_owned()).ok();
+                }
+            })
+            .start(&handle, sockets.clone(), service_name.clone());
+        let socket_v6 = sockets.v6().expect("an IPv6 socket");
+        disable_multicast_all_v6(&socket_v6);
+        socket_v6
+            .leave_multicast_v6(&socket::MDNS_IPV6, reader_v6_iface)
+            .expect("reader leaves IPv6 group");
+
+        let _v4_peer = Discoverer::new_interactive(service.clone(), "v4peer".to_owned())
+            .with_ip_class(IpClass::V4Only)
+            .with_cadence(Duration::from_millis(500))
+            .with_addrs(1, [IpAddr::from([192, 0, 2, 1])])
+            .spawn(&handle)
+            .expect("v4 peer starts");
+
+        let v6_sockets = Sockets::from_parts_for_test(None, Some(writer_v6), Vec::new());
+        let _v6_writer = Discoverer::new_interactive(service, "v6writer".to_owned())
+            .with_addrs(1, [IpAddr::from(Ipv6Addr::LOCALHOST)])
+            .start(&handle, v6_sockets, service_name);
+
+        let mut saw_v4 = false;
+        let mut saw_v6 = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        while !(saw_v4 && saw_v6) {
+            let Ok(Some(peer)) = tokio::time::timeout_at(deadline, heard.recv()).await else {
+                break;
+            };
+            if peer == "v4peer" {
+                saw_v4 = true;
+            } else if peer == "v6writer" {
+                saw_v6 = true;
+            }
+        }
+        assert!(saw_v4, "reader did not hear IPv4 traffic in the test");
+        assert!(
+            saw_v6,
+            "reader with lost IPv6 group did not hear IPv6 writer while IPv4 traffic arrived"
+        );
+    }
+
+    /// A node whose IPv6 socket sends probes that do not loop back refreshes IPv6 after
+    /// `DEAF_PROBES` unheard probes; that refresh must not keep restarting unsolicited announcements.
     #[tokio::test]
     async fn a_refresh_on_a_silent_family_does_not_restart_announcements() {
         use hickory_proto::{
@@ -767,7 +842,7 @@ mod tests {
 
         let refreshes_before = writer_sockets.refresh_count(socket::IP::Ipv6);
 
-        // For 4 s (well under the 8.9 s silence limit for 30 peers), IPv6 refreshes ~3 times.
+        // For 4 s (well under the 8.9 s silence limit for 30 peers), IPv6 refreshes at least once.
         let mut extra_announcements = 0usize;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         while let Ok(Some(())) = tokio::time::timeout_at(deadline, rx.recv()).await {
