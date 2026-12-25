@@ -162,7 +162,7 @@ pub async fn sender(
         let timeout = tokio::spawn(async move {
             // grow the interval from which the randomized part is draw
             // with the swarm size to keep the number of duplicates low
-            let interval = tau * swarm_size as u32 / 10;
+            let interval = query_wait_interval(tau, cutoff, swarm_size);
             let millionth = rng().random_range(0..1_000_000);
             let delay = tau + interval / 1_000_000 * millionth;
             tracing::debug!(?delay, "waiting for query");
@@ -436,11 +436,20 @@ fn update_response(
     }
 }
 
+/// Upper bound of the randomized part of the query wait.
+///
+/// Keeps the divisor of 10 for `cutoff <= 10` and scales down with `cutoff` above 10 so one query
+/// round stays shorter than the peer grace period (`GRACE_PERIODS * tau * swarm / cutoff`).
+fn query_wait_interval(tau: Duration, cutoff: u32, swarm_size: usize) -> Duration {
+    let swarm = u32::try_from(swarm_size).unwrap_or(u32::MAX);
+    tau.saturating_mul(swarm) / cutoff.max(10)
+}
+
 /// Longest time from the end of one silent round until this node answers in the next.
 fn longest_round(tau: Duration, cutoff: u32, swarm_size: usize) -> Duration {
     let cutoff = cutoff.max(1);
     let swarm = u32::try_from(swarm_size).unwrap_or(u32::MAX);
-    let max_query_wait = tau + tau.saturating_mul(swarm) / 10;
+    let max_query_wait = tau.saturating_add(query_wait_interval(tau, cutoff, swarm_size));
     let max_response_wait = RESPONSE_DELAY.saturating_mul(swarm) / cutoff;
     let max_extra_delay = RESPONSE_DELAY.saturating_mul((swarm / cutoff).min(10));
     max_query_wait
@@ -470,11 +479,22 @@ mod tests {
                 2u32,
             ),
             ("default (10 s, cutoff 10)", Duration::from_secs(10), 10u32),
+            (
+                "high rate interactive (0.7 s, cutoff 40)",
+                Duration::from_millis(700),
+                40u32,
+            ),
+            (
+                "high rate (10 s, cutoff 50)",
+                Duration::from_secs(10),
+                50u32,
+            ),
         ];
         let mut failures = Vec::new();
         for (name, tau, cutoff) in profiles {
             let mut late_40 = Vec::new();
             let mut late_400 = Vec::new();
+            let mut collapsed = Vec::new();
             for swarm_size in 1..=400usize {
                 let limit = silence_limit(tau, cutoff, swarm_size);
                 let round = longest_round(tau, cutoff, swarm_size);
@@ -485,19 +505,24 @@ mod tests {
                     }
                     late_400.push(swarm_size);
                 }
+                if limit.is_zero() {
+                    collapsed.push(swarm_size);
+                }
             }
-            if !late_400.is_empty() {
+            if !late_400.is_empty() || !collapsed.is_empty() {
                 failures.push(format!(
-                    "{name}: 1..=40 failed ({}) {:?}; 1..=400 failed ({})",
+                    "{name}: late 1..=40 ({}) {:?}; late 1..=400 ({}); collapsed to zero ({}) first {:?}",
                     late_40.len(),
                     late_40,
-                    late_400.len()
+                    late_400.len(),
+                    collapsed.len(),
+                    collapsed.first()
                 ));
             }
         }
         assert!(
             failures.is_empty(),
-            "silence_limit + longest_round exceeds drop time:\n{}",
+            "silence_limit bounds failed:\n{}",
             failures.join("\n")
         );
     }
