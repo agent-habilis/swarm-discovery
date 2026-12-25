@@ -3,7 +3,7 @@ use hickory_proto::op::Message;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     sync::{Arc, RwLock},
 };
 use thiserror::Error;
@@ -470,86 +470,88 @@ impl Sockets {
             }
         };
 
-        // Use multi-interface mode only for IPv4 when interface sockets are available
-        let use_multi_interface = !self.interface_sockets_v4.read().unwrap().is_empty()
-            && matches!(mode, Mode::V4 | Mode::Any);
+        match mode {
+            Mode::V4 => Sent {
+                v4: self.send_v4(&bytes, msg).await,
+                v6: false,
+            },
+            Mode::V6 => Sent {
+                v4: false,
+                v6: self.send_v6(&bytes, msg, false).await,
+            },
+            Mode::Any => {
+                let has_multi_v4 = !self.interface_sockets_v4.read().unwrap().is_empty();
+                if has_multi_v4 {
+                    let v4 = self.send_msg_multi_interface_v4(&bytes, msg).await;
+                    let v6 = self.send_v6(&bytes, msg, v4).await;
+                    Sent { v4, v6 }
+                } else if self.v4.is_some() {
+                    Sent {
+                        v4: self.send_v4(&bytes, msg).await,
+                        v6: false,
+                    }
+                } else {
+                    Sent {
+                        v4: false,
+                        v6: self.send_v6(&bytes, msg, false).await,
+                    }
+                }
+            }
+            Mode::All => {
+                let v4 = self.send_v4(&bytes, msg).await;
+                let v6 = self.send_v6(&bytes, msg, v4).await;
+                Sent { v4, v6 }
+            }
+        }
+    }
 
-        if use_multi_interface {
+    async fn send_v4(&self, bytes: &[u8], msg: &Message) -> bool {
+        let has_multi_v4 = !self.interface_sockets_v4.read().unwrap().is_empty();
+        if has_multi_v4 {
             tracing::debug!(
                 "Using multi-interface mode for IPv4 sending, {} interfaces available",
                 self.interface_sockets_v4.read().unwrap().len()
             );
-            let v4 = self.send_msg_multi_interface_v4(&bytes, msg).await;
-            let mut v6 = false;
-
-            // If mode is Any, also send on IPv6 if available
-            if matches!(mode, Mode::Any) {
-                if let Some(v6_sock) = &self.v6 {
-                    if let Err(e) = v6_sock.send_to(&bytes, (MDNS_IPV6, MDNS_PORT)).await {
-                        if v4 {
-                            tracing::debug!("error sending mDNS on IPv6: {}", e);
-                        } else {
-                            tracing::warn!("error sending mDNS on IPv6: {}", e);
-                        }
-                    } else {
-                        tracing::debug!(
-                            q = msg.queries.len(),
-                            an = msg.answers.len(),
-                            ad = msg.additionals.len(),
-                            "sent {} bytes on IPv6",
-                            bytes.len()
-                        );
-                        v6 = true;
-                    }
-                }
-            }
-            Sent { v4, v6 }
+            return self.send_msg_multi_interface_v4(bytes, msg).await;
+        }
+        let Some(v4) = &self.v4 else {
+            return false;
+        };
+        if let Err(e) = v4.send_to(bytes, (MDNS_IPV4, MDNS_PORT)).await {
+            tracing::warn!("error sending mDNS: {}", e);
+            false
         } else {
-            // Single interface mode or IPv6-only
-            let target = match mode {
-                Mode::V4 => self
-                    .v4
-                    .as_ref()
-                    .map(|sock| (sock, IpAddr::from(MDNS_IPV4), IP::Ipv4)),
-                Mode::V6 => self
-                    .v6
-                    .as_ref()
-                    .map(|sock| (sock, IpAddr::from(MDNS_IPV6), IP::Ipv6)),
-                Mode::Any => {
-                    if let Some(v4) = &self.v4 {
-                        Some((v4, IpAddr::from(MDNS_IPV4), IP::Ipv4))
-                    } else {
-                        self.v6
-                            .as_ref()
-                            .map(|v6| (v6, IpAddr::from(MDNS_IPV6), IP::Ipv6))
-                    }
-                }
-            };
-            let Some((socket, addr, family)) = target else {
-                return Sent::default();
-            };
-            if let Err(e) = socket.send_to(&bytes, (addr, MDNS_PORT)).await {
-                tracing::warn!("error sending mDNS: {}", e);
-                Sent::default()
+            tracing::debug!(
+                q = msg.queries.len(),
+                an = msg.answers.len(),
+                ad = msg.additionals.len(),
+                "sent {} bytes",
+                bytes.len()
+            );
+            true
+        }
+    }
+
+    async fn send_v6(&self, bytes: &[u8], msg: &Message, secondary: bool) -> bool {
+        let Some(v6) = &self.v6 else {
+            return false;
+        };
+        if let Err(e) = v6.send_to(bytes, (MDNS_IPV6, MDNS_PORT)).await {
+            if secondary {
+                tracing::debug!("error sending mDNS on IPv6: {}", e);
             } else {
-                tracing::debug!(
-                    q = msg.queries.len(),
-                    an = msg.answers.len(),
-                    ad = msg.additionals.len(),
-                    "sent {} bytes",
-                    bytes.len()
-                );
-                match family {
-                    IP::Ipv4 => Sent {
-                        v4: true,
-                        v6: false,
-                    },
-                    IP::Ipv6 => Sent {
-                        v4: false,
-                        v6: true,
-                    },
-                }
+                tracing::warn!("error sending mDNS on IPv6: {}", e);
             }
+            false
+        } else {
+            tracing::debug!(
+                q = msg.queries.len(),
+                an = msg.answers.len(),
+                ad = msg.additionals.len(),
+                "sent {} bytes on IPv6",
+                bytes.len()
+            );
+            true
         }
     }
 
@@ -586,6 +588,7 @@ pub enum Mode {
     V4,
     V6,
     Any,
+    All,
 }
 
 #[cfg(test)]
@@ -650,4 +653,83 @@ pub(crate) fn socket_v6_for_test() -> UdpSocket {
         return UdpSocket::from_std(std::net::UdpSocket::from(socket)).expect("tokio v6 socket");
     }
     panic!("no IPv6 interface can join and route ff02::fb multicast");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::op::{MessageType, OpCode};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing::instrument::WithSubscriber;
+    use tracing::Level;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    struct WarnCounter(Arc<AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCounter {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() <= Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    async fn failing_v6_socket() -> UdpSocket {
+        // An IPv4 socket rejects an IPv6 destination on every OS regardless of routing.
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind v4")
+    }
+
+    #[tokio::test]
+    async fn mode_all_logs_secondary_v6_error_at_debug_not_warn() {
+        let msg = Message::new(0, MessageType::Response, OpCode::Query);
+
+        let dual = Sockets::from_parts_for_test(
+            Some(socket_v4(None).expect("v4 socket")),
+            Some(failing_v6_socket().await),
+            Vec::new(),
+        );
+        let warns = Arc::new(AtomicUsize::new(0));
+        let sub = tracing_subscriber::Registry::default().with(WarnCounter(warns.clone()));
+        let sent = dual.send_msg(&msg, Mode::All).with_subscriber(sub).await;
+        assert_eq!(
+            sent,
+            Sent {
+                v4: true,
+                v6: false
+            }
+        );
+        assert_eq!(
+            warns.load(Ordering::Relaxed),
+            0,
+            "secondary IPv6 send failure must not warn when IPv4 succeeded"
+        );
+
+        let v6_only =
+            Sockets::from_parts_for_test(None, Some(failing_v6_socket().await), Vec::new());
+        let warns_only = Arc::new(AtomicUsize::new(0));
+        let sub_only =
+            tracing_subscriber::Registry::default().with(WarnCounter(warns_only.clone()));
+        let sent_only = v6_only
+            .send_msg(&msg, Mode::All)
+            .with_subscriber(sub_only)
+            .await;
+        assert_eq!(
+            sent_only,
+            Sent {
+                v4: false,
+                v6: false
+            }
+        );
+        assert_eq!(
+            warns_only.load(Ordering::Relaxed),
+            1,
+            "IPv6 send failure must still warn when no IPv4 send succeeded"
+        );
+    }
 }

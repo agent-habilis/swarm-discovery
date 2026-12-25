@@ -119,7 +119,7 @@ impl Announcer {
         let Some(response) = response.filter(|_| self.left > 0) else {
             return;
         };
-        sockets.send_msg(response, Mode::Any).await;
+        sockets.send_msg(response, Mode::All).await;
         self.last = Some(Instant::now());
         self.left -= 1;
         if self.left > 0 {

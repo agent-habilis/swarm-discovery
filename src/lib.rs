@@ -527,6 +527,43 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     fn disable_multicast_all_v4(_socket: &tokio::net::UdpSocket) {}
 
+    /// An unsolicited announcement has no query family, so a node with both sockets open must
+    /// announce on IPv6 as well as IPv4.
+    #[tokio::test]
+    async fn an_announcement_reaches_ipv6_when_both_families_are_open() {
+        let handle = Handle::current();
+        let service = format!("annv6{}", std::process::id());
+        let service_name =
+            Name::from_str(&format!("_{service}._udp.local.")).expect("a service name");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let reader_sockets =
+            Sockets::from_parts_for_test(None, Some(socket::socket_v6_for_test()), Vec::new());
+        let _reader = Discoverer::new(service.clone(), "reader".to_owned())
+            .with_cadence(Duration::from_secs(60))
+            .with_callback(move |peer, record| {
+                if peer == "writer" && !record.addrs().is_empty() {
+                    tx.send(()).ok();
+                }
+            })
+            .start(&handle, reader_sockets, service_name.clone());
+
+        let writer_sockets = Sockets::from_parts_for_test(
+            Some(socket::socket_v4(None).expect("v4 socket")),
+            Some(socket::socket_v6_for_test()),
+            Vec::new(),
+        );
+        let _writer = Discoverer::new(service, "writer".to_owned())
+            .with_cadence(Duration::from_secs(60))
+            .with_addrs(1, [IpAddr::from([192, 0, 2, 2])])
+            .start(&handle, writer_sockets, service_name);
+
+        let heard = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert!(
+            matches!(heard, Ok(Some(()))),
+            "IPv6 reader did not hear announcement from dual-stack writer within 2 s"
+        );
+    }
     /// A record that keeps changing faster than the announce delay must still be announced.
     #[tokio::test]
     async fn a_record_that_changes_rapidly_is_still_announced() {
