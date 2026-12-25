@@ -379,12 +379,15 @@ impl Sockets {
     pub fn join_again(&self, family: IP) {
         match family {
             IP::Ipv4 => {
+                // Hold the map read lock across main-v4 membership updates so concurrent
+                // interface additions and removals serialize with refresh.
+                let interfaces = self.interface_sockets_v4.read().unwrap();
                 if let Some(v4) = &self.v4 {
                     let left = v4.leave_multicast_v4(MDNS_IPV4, Ipv4Addr::UNSPECIFIED);
                     let joined = v4.join_multicast_v4(MDNS_IPV4, Ipv4Addr::UNSPECIFIED);
                     tracing::debug!(?left, ?joined, "joined the multicast group again on IPv4");
                 }
-                for addr in self.get_all_interface_addresses_v4() {
+                for &addr in interfaces.keys() {
                     self.leave_group_on_main_v4(addr);
                     self.join_group_on_main_v4(addr);
                 }
@@ -415,15 +418,22 @@ impl Sockets {
         // Create the interface-specific socket for sending
         let socket = socket_v4(Some(addr))?;
 
+        let mut unused_socket = None;
         {
             let mut interfaces = self.interface_sockets_v4.write().unwrap();
             // need to recheck since we dropped the lock in between
-            interfaces.entry(addr).or_insert_with(|| {
-                tracing::info!("Added interface {} for multicast", addr);
-                Arc::new(socket)
-            });
+            match interfaces.entry(addr) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    tracing::info!("Added interface {} for multicast", addr);
+                    entry.insert(Arc::new(socket));
+                    self.join_group_on_main_v4(addr);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    unused_socket = Some(socket);
+                }
+            }
         }
-        self.join_group_on_main_v4(addr);
+        drop(unused_socket);
         Ok(())
     }
 
@@ -432,12 +442,11 @@ impl Sockets {
     pub fn remove_interface_v4(&self, addr: Ipv4Addr) -> bool {
         let mut interfaces = self.interface_sockets_v4.write().unwrap();
 
-        if interfaces.contains_key(&addr) {
-            let socket = interfaces.remove(&addr);
+        if let Some(socket) = interfaces.remove(&addr) {
+            self.leave_group_on_main_v4(addr);
             drop(interfaces);
             // drop socket outside the lock
             drop(socket);
-            self.leave_group_on_main_v4(addr);
             tracing::info!("Removed interface {} from multicast", addr);
 
             true
@@ -730,6 +739,73 @@ mod tests {
             warns_only.load(Ordering::Relaxed),
             1,
             "IPv6 send failure must still warn when no IPv4 send succeeded"
+        );
+    }
+
+    /// Removing an interface must not race with `join_again` and leave a stale group membership
+    /// behind on the main wildcard IPv4 socket.
+    #[test]
+    fn a_removed_interface_is_not_rejoined_by_refresh() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _entered = rt.enter();
+        let sockets = Sockets::new(IpClass::V4Only, Vec::new()).expect("v4 socket");
+        let v4 = sockets.v4().expect("v4 socket");
+
+        // Ensure loopback is not already joined via the default route before the test begins.
+        let _ = v4.leave_multicast_v4(MDNS_IPV4, Ipv4Addr::LOCALHOST);
+        assert!(
+            v4.leave_multicast_v4(MDNS_IPV4, Ipv4Addr::LOCALHOST)
+                .is_err(),
+            "loopback should not be a member before adding the interface"
+        );
+
+        let iterations = 2_000usize;
+        let mut leaked = 0usize;
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let sockets_bg = sockets.clone();
+        let barrier_bg = barrier.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..iterations {
+                barrier_bg.wait();
+                sockets_bg.join_again(IP::Ipv4);
+                barrier_bg.wait();
+            }
+        });
+
+        for i in 0..iterations {
+            sockets
+                .add_interface_v4(Ipv4Addr::LOCALHOST)
+                .expect("add loopback interface");
+            // Hold a clone of the interface socket, just as the per-interface receiver task does
+            // in guardian::guardian, so remove_interface_v4 drops only its Arc reference before
+            // calling leave_group_on_main_v4.
+            let _held = sockets.get_interface_socket_v4(Ipv4Addr::LOCALHOST);
+            barrier.wait();
+            // Sweep removal across the time join_again takes on the default interface so it
+            // overlaps the per-interface leave/join window on the unlocked implementation.
+            let stagger = std::time::Duration::from_micros((i % 32) as u64);
+            let start = std::time::Instant::now();
+            while start.elapsed() < stagger {
+                std::hint::spin_loop();
+            }
+            assert!(sockets.remove_interface_v4(Ipv4Addr::LOCALHOST));
+            barrier.wait();
+            drop(_held);
+            if v4
+                .leave_multicast_v4(MDNS_IPV4, Ipv4Addr::LOCALHOST)
+                .is_ok()
+            {
+                leaked += 1;
+            }
+        }
+        handle.join().expect("refresh thread");
+        assert_eq!(
+            leaked, 0,
+            "removed interface 127.0.0.1 was rejoined by refresh in {leaked} of {iterations} rounds"
         );
     }
 }
