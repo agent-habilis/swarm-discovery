@@ -139,6 +139,7 @@ fn a_new_address_is_heard_at_once() {
     let _crowd = Crowd::start(&service, 400, Duration::from_millis(100));
     let (_reader, heard) = node(&runtime, &service, "reader", cadence);
     let (writer, _) = node(&runtime, &service, "writer", cadence);
+    // Wait so the writer has heard the crowd and knows its size before it gets its address.
     thread::sleep(Duration::from_secs(3));
 
     writer.add(1, address());
@@ -159,8 +160,10 @@ fn an_old_record_is_heard_by_a_new_node() {
     let cadence = Duration::from_millis(100);
     let _crowd = Crowd::start(&service, 40, Duration::from_millis(20));
     let (writer, _) = node(&runtime, &service, "writer", cadence);
+    // Wait so the writer has heard the crowd and knows its size before it gets its address.
     thread::sleep(Duration::from_secs(1));
     writer.add(1, address());
+    // Wait so both initial announcements (at 20 ms and 1 s later) finish before the reader starts.
     thread::sleep(Duration::from_secs(3));
 
     let (_reader, heard) = node(&runtime, &service, "reader", cadence);
