@@ -517,6 +517,16 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
     use tokio::sync::mpsc;
 
+    #[cfg(target_os = "linux")]
+    fn disable_multicast_all_v4(socket: &tokio::net::UdpSocket) {
+        socket2::SockRef::from(socket)
+            .set_multicast_all_v4(false)
+            .expect("disable IP_MULTICAST_ALL");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn disable_multicast_all_v4(_socket: &tokio::net::UdpSocket) {}
+
     /// A record that keeps changing faster than the announce delay must still be announced.
     #[tokio::test]
     async fn a_record_that_changes_rapidly_is_still_announced() {
@@ -582,6 +592,7 @@ mod tests {
             })
             .start(&handle, sockets.clone(), service_name);
         let socket = sockets.v4().expect("an IPv4 socket");
+        disable_multicast_all_v4(&socket);
         socket
             .leave_multicast_v4(socket::MDNS_IPV4, Ipv4Addr::UNSPECIFIED)
             .expect("the reader leaves the group");
