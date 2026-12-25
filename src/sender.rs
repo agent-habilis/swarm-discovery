@@ -27,9 +27,10 @@ const ANNOUNCEMENTS: u32 = 2;
 /// The shortest time between two announcements of one node (RFC 6762, section 8.3).
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// A node answers in 1 of `swarm_size / cutoff` rounds when the others follow the same rules, and the others drop it
-/// after 3 times that time (see `updater`). After 2 times that time with no answer it answers in any case: some node
-/// does not follow the rules, for example a node that hears nothing and so never stays silent.
+/// A node answers in 1 of `max(1, swarm_size / cutoff)` rounds when the others follow the same rules, and the others
+/// drop it after [`updater::GRACE_PERIODS`] times that period. After `SILENT_PERIODS` times that period (or sooner
+/// when one full round must stay in reserve before the drop time) it answers in any case: some node may not follow
+/// the rules, for example a node that hears nothing and so never stays silent.
 const SILENT_PERIODS: u32 = 2;
 
 /// A node hears its own queries. After so many queries in a row with nothing heard, it is no longer in the
@@ -112,7 +113,7 @@ pub async fn sender(
 ) {
     let tau = discoverer.tau;
     let phi = discoverer.phi;
-    let cutoff = (tau.as_secs_f32() * phi).ceil() as u32;
+    let cutoff = ((tau.as_secs_f32() * phi).ceil() as u32).max(1);
 
     let query = make_query(&service_name);
     let mut response = make_response(&discoverer, &service_name);
@@ -213,8 +214,6 @@ pub async fn sender(
             me.send(MdnsMsg::Timeout(timeout_count));
         });
 
-        let silence_limit = tau * SILENT_PERIODS * (swarm_size as u32).div_ceil(cutoff).max(1);
-        let must_answer = last_answer.elapsed() >= silence_limit;
         let mut response_count = 0;
         has_responded = false;
         loop {
@@ -224,7 +223,9 @@ pub async fn sender(
                         heard = true;
                         response_count += resp.len() as u32;
                         updater.send(updater::Input::Peers(resp));
-                        if response_count >= cutoff && !must_answer {
+                        if response_count >= cutoff
+                            && last_answer.elapsed() < silence_limit(tau, cutoff, swarm_size)
+                        {
                             timeout.abort();
                             break;
                         }
@@ -394,5 +395,72 @@ fn update_response(
             // Interface changes don't affect the response content
             None
         }
+    }
+}
+
+/// Longest time from the end of one silent round until this node answers in the next.
+fn longest_round(tau: Duration, cutoff: u32, swarm_size: usize) -> Duration {
+    let cutoff = cutoff.max(1);
+    let swarm = u32::try_from(swarm_size).unwrap_or(u32::MAX);
+    let max_query_wait = tau + tau.saturating_mul(swarm) / 10;
+    let max_response_wait = RESPONSE_DELAY.saturating_mul(swarm) / cutoff;
+    let max_extra_delay = RESPONSE_DELAY.saturating_mul((swarm / cutoff).min(10));
+    max_query_wait
+        .saturating_add(max_response_wait)
+        .saturating_add(max_extra_delay)
+}
+
+/// Longest time this node may stay silent before it must answer in the next round.
+fn silence_limit(tau: Duration, cutoff: u32, swarm_size: usize) -> Duration {
+    let cutoff = cutoff.max(1);
+    let swarm = u32::try_from(swarm_size).unwrap_or(u32::MAX).max(cutoff);
+    let grace = updater::per_peer_grace_period(tau, cutoff, swarm_size);
+    let target = tau.saturating_mul(SILENT_PERIODS).saturating_mul(swarm) / cutoff;
+    target.min(grace.saturating_sub(longest_round(tau, cutoff, swarm_size)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_limit_leaves_one_round_before_peer_drop() {
+        let profiles = [
+            (
+                "interactive (0.7 s, cutoff 2)",
+                Duration::from_millis(700),
+                2u32,
+            ),
+            ("default (10 s, cutoff 10)", Duration::from_secs(10), 10u32),
+        ];
+        let mut failures = Vec::new();
+        for (name, tau, cutoff) in profiles {
+            let mut late_40 = Vec::new();
+            let mut late_400 = Vec::new();
+            for swarm_size in 1..=400usize {
+                let limit = silence_limit(tau, cutoff, swarm_size);
+                let round = longest_round(tau, cutoff, swarm_size);
+                let drop_time = updater::per_peer_grace_period(tau, cutoff, swarm_size);
+                if limit + round > drop_time {
+                    if swarm_size <= 40 {
+                        late_40.push(swarm_size);
+                    }
+                    late_400.push(swarm_size);
+                }
+            }
+            if !late_400.is_empty() {
+                failures.push(format!(
+                    "{name}: 1..=40 failed ({}) {:?}; 1..=400 failed ({})",
+                    late_40.len(),
+                    late_40,
+                    late_400.len()
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "silence_limit + longest_round exceeds drop time:\n{}",
+            failures.join("\n")
+        );
     }
 }

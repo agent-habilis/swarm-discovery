@@ -6,6 +6,20 @@ use std::{
 };
 use tokio::time::sleep;
 
+/// Number of per-peer periods before a peer that has not been heard is dropped.
+pub(crate) const GRACE_PERIODS: u32 = 3;
+
+/// Time after which a peer that has not been heard is dropped.
+///
+/// The swarm sends `min(swarm_size, cutoff)` responses per cadence `tau`, so each peer's average
+/// response period is `tau * max(1, swarm_size / cutoff)`. A peer is kept for `GRACE_PERIODS`
+/// such periods to absorb jitter.
+pub(crate) fn per_peer_grace_period(tau: Duration, cutoff: u32, swarm_size: usize) -> Duration {
+    let cutoff = cutoff.max(1);
+    let swarm = u32::try_from(swarm_size).unwrap_or(u32::MAX).max(cutoff);
+    tau.saturating_mul(GRACE_PERIODS).saturating_mul(swarm) / cutoff
+}
+
 pub enum Input {
     Peers(BTreeMap<String, Peer>),
     GC,
@@ -53,12 +67,8 @@ pub async fn updater(
                     continue;
                 }
                 let now = Instant::now();
-                // we send min(swarmsize, ceil(tau * phi)) per cadence
-                let expected_frequency =
-                    (tau.as_secs_f32() * phi).ceil().min(peers.len() as f32) / tau.as_secs_f32();
-                let frequency_per_peer = expected_frequency / peers.len() as f32;
-                // take per-peer cadence times three to account for jitter
-                let per_peer_grace_period = Duration::from_secs_f32(3.0 / frequency_per_peer);
+                let cutoff = (tau.as_secs_f32() * phi).ceil() as u32;
+                let per_peer_grace_period = per_peer_grace_period(tau, cutoff, peers.len());
                 peers.retain(|peer_id, peer| {
                     let age = now
                         .checked_duration_since(peer.last_seen)
