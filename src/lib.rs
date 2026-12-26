@@ -697,6 +697,78 @@ mod tests {
         );
     }
 
+    /// Traffic on IPv6 must not hide that a named IPv4 interface lost its multicast group
+    /// membership.
+    #[tokio::test]
+    async fn a_node_that_lost_named_ipv4_interface_hears_again_despite_ipv6_traffic() {
+        let (Some(reader_v6), Some(peer_v6)) =
+            (socket::socket_v6_for_test(), socket::socket_v6_for_test())
+        else {
+            eprintln!("skipping test: no IPv6 multicast interface available");
+            return;
+        };
+        let handle = Handle::current();
+        let service = format!("v4ifdeaf{}", std::process::id());
+        let service_name =
+            Name::from_str(&format!("_{service}._udp.local.")).expect("a service name");
+        let loopback = vec![Ipv4Addr::LOCALHOST];
+        let (sender, mut heard) = mpsc::unbounded_channel();
+        let sockets = Sockets::from_parts_for_test(
+            Some(socket::socket_v4(None).expect("v4 socket")),
+            Some(reader_v6),
+            loopback.clone(),
+        );
+        let _reader = Discoverer::new_interactive(service.clone(), "reader".to_owned())
+            .with_callback(move |peer, record| {
+                if !record.addrs().is_empty() {
+                    sender.send(peer.to_owned()).ok();
+                }
+            })
+            .start(&handle, sockets.clone(), service_name.clone());
+        let socket_v4 = sockets.v4().expect("an IPv4 socket");
+        disable_multicast_all_v4(&socket_v4);
+        socket_v4
+            .leave_multicast_v4(socket::MDNS_IPV4, Ipv4Addr::LOCALHOST)
+            .expect("reader leaves named IPv4 interface group");
+        let _ = socket_v4.leave_multicast_v4(socket::MDNS_IPV4, Ipv4Addr::UNSPECIFIED);
+
+        let v6_sockets = Sockets::from_parts_for_test(None, Some(peer_v6), Vec::new());
+        let _v6_peer = Discoverer::new_interactive(service.clone(), "v6peer".to_owned())
+            .with_cadence(Duration::from_millis(200))
+            .with_addrs(1, [IpAddr::from(Ipv6Addr::LOCALHOST)])
+            .start(&handle, v6_sockets, service_name);
+
+        let _v4_writer = Discoverer::new_interactive(service, "v4writer".to_owned())
+            .with_ip_class(IpClass::V4Only)
+            .with_multicast_interfaces_v4(loopback)
+            .with_addrs(1, [IpAddr::from([192, 0, 2, 2])])
+            .spawn(&handle)
+            .expect("v4 writer starts");
+
+        let mut saw_v6 = false;
+        let mut saw_v4 = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        while !(saw_v6 && saw_v4) {
+            let Ok(Some(peer)) = tokio::time::timeout_at(deadline, heard.recv()).await else {
+                break;
+            };
+            if peer == "v6peer" {
+                saw_v6 = true;
+            } else if peer == "v4writer" {
+                saw_v4 = true;
+            }
+        }
+        assert!(saw_v6, "reader did not hear IPv6 traffic in the test");
+        assert!(
+            sockets.refresh_count(socket::IP::Ipv4) >= 1,
+            "expected IPv4 multicast refresh before recovery"
+        );
+        assert!(
+            saw_v4,
+            "reader with lost named IPv4 interface group did not hear IPv4 writer while IPv6 traffic arrived"
+        );
+    }
+
     /// Traffic on IPv4 must not hide that IPv6 lost its multicast group membership when default
     /// multicast interfaces are used.
     #[tokio::test]

@@ -42,8 +42,10 @@ const DEAF_PROBES: u32 = 3;
 const PROBE_INTERVAL_ROUNDS: u32 = 5;
 
 /// Upper bound on the backoff interval between probe cycles when a family stays deaf while sends
-/// succeed. Keeps steady-state traffic low (~7.4 probes/min at 0.7 s cadence) while bounding
-/// recovery delay to ~32 s if a silent blackhole outage clears.
+/// succeed: a backed-off cycle waits at least 30 s, or 5 rounds (`PROBE_INTERVAL_ROUNDS * tau`)
+/// if that is longer (for example 50 s plus jitter at the 10 s default cadence). Keeps
+/// steady-state probe traffic low (8..12 probes/min measured at 0.7 s interactive cadence) while
+/// bounding recovery delay to ~32 s if a silent blackhole outage clears.
 const MAX_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Several changes of a record that come together are announced once.
@@ -108,9 +110,9 @@ impl FamilyHealth {
 }
 
 /// Monitors one address family by sending a no-answer probe when the family has been silent for
-/// [`PROBE_INTERVAL_ROUNDS`] rounds, refreshing the multicast group after [`DEAF_PROBES`] unheard
-/// probes each wait one round without reply, and backing off exponentially if the family remains
-/// deaf while sends succeed.
+/// [`PROBE_INTERVAL_ROUNDS`] rounds, refreshing the multicast group after [`DEAF_PROBES`] probes
+/// that each waited one round with no packet heard, and backing off exponentially if the family
+/// remains deaf while sends succeed.
 struct FamilyProber {
     family: IP,
     tau: Duration,
