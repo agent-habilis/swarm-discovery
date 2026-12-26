@@ -307,6 +307,10 @@ impl Announcer {
         let Some(response) = response.filter(|_| self.left > 0) else {
             return;
         };
+        // Records from `make_response` cannot fail `Message::to_vec()` (names are validated at
+        // spawn, TXT entries are capped at 255 bytes by `validate_txt_attribute`, and oversized
+        // record lists truncate instead of erroring in `hickory_proto`), so `Sent::default()` here
+        // reflects a socket send failure rather than an unencodable record.
         let sent = sockets.send_msg(response, Mode::All).await;
         self.last = Some(Instant::now());
         if sent.v4 || sent.v6 {

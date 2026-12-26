@@ -326,10 +326,9 @@ impl Discoverer {
     /// Note that the product τ•φ must be greater than 1 for the rate limiting to work correctly.
     /// For human interactive applications it is recommended to set τ=0.7s and φ=2.5 (see [Discoverer::new_interactive]).
     ///
-    /// Below 200 ms (and at 200 ms when `cutoff >= 10` and `swarm_size == cutoff`), the silence
-    /// limit reaches zero so each node answers in each round, and when
-    /// `tau < 200 * r / (2 * r - 1) ms` (where `r = swarm_size / cutoff`) a worst-case round
-    /// exceeds the peer grace period so a healthy peer can be dropped.
+    /// At 200 ms or less, the silence limit can reach zero, and then each node answers in each
+    /// round. A short cadence can also make a worst-case round longer than the peer grace period,
+    /// so a healthy peer can be dropped.
     ///
     /// The default is 10 seconds.
     pub fn with_cadence(mut self, tau: Duration) -> Self {
