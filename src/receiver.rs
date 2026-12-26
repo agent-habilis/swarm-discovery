@@ -1,4 +1,4 @@
-use crate::{sender::MdnsMsg, Peer, TxtData};
+use crate::{sender::MdnsMsg, socket::IP, Peer, TxtData};
 use acto::{ActoCell, ActoRef, ActoRuntime};
 use hickory_proto::{
     op::Message,
@@ -20,6 +20,7 @@ pub async fn receiver(
     _ctx: ActoCell<(), impl ActoRuntime>,
     service_name: Name,
     socket: Arc<UdpSocket>,
+    family: IP,
     target: ActoRef<MdnsMsg>,
 ) -> Result<(), ReceiverError> {
     let mut buf = [0; 1472];
@@ -30,13 +31,13 @@ pub async fn receiver(
             .map_err(ReceiverError::from)?;
         let msg = &buf[..len];
         tracing::trace!("received {} bytes from {}", len, addr);
-        if let Some(msg) = handle_msg(msg, &service_name, addr.ip()) {
+        if let Some(msg) = handle_msg(msg, &service_name, family) {
             target.send(msg);
         }
     }
 }
 
-fn handle_msg(buf: &[u8], service_name: &Name, addr: IpAddr) -> Option<MdnsMsg> {
+fn handle_msg(buf: &[u8], service_name: &Name, family: IP) -> Option<MdnsMsg> {
     let packet = match Message::from_vec(buf) {
         Ok(p) => p,
         Err(e) => {
@@ -64,9 +65,9 @@ fn handle_msg(buf: &[u8], service_name: &Name, addr: IpAddr) -> Option<MdnsMsg> 
             continue;
         }
         tracing::debug!("received mDNS query for {}", question.name());
-        return Some(match addr {
-            IpAddr::V4(_) => MdnsMsg::QueryV4,
-            IpAddr::V6(_) => MdnsMsg::QueryV6,
+        return Some(match family {
+            IP::Ipv4 => MdnsMsg::QueryV4,
+            IP::Ipv6 => MdnsMsg::QueryV6,
         });
     }
 
@@ -175,5 +176,70 @@ fn handle_msg(buf: &[u8], service_name: &Name, addr: IpAddr) -> Option<MdnsMsg> 
         };
         ret.insert(peer_id, peer);
     }
-    Some(MdnsMsg::Response(ret))
+    Some(MdnsMsg::Response(family, ret))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sender::make_probe;
+    use hickory_proto::{
+        op::{Message, MessageType, OpCode, Query},
+        rr::{rdata, Record},
+    };
+
+    #[test]
+    fn an_empty_group_packet_counts_as_heard() {
+        let our_service = Name::from_str("_ours._udp.local.").expect("our service");
+        let other_service = Name::from_str("_other._udp.local.").expect("other service");
+
+        // Our own no-answer probe becomes an empty Response for its family, not a Query.
+        let probe_bytes = make_probe(&our_service).to_vec().expect("encode probe");
+        match handle_msg(&probe_bytes, &our_service, IP::Ipv6) {
+            Some(MdnsMsg::Response(IP::Ipv6, peers)) => assert!(peers.is_empty()),
+            other => panic!(
+                "expected empty IPv6 response for probe, got {:?}",
+                other.is_some()
+            ),
+        }
+
+        // A query for another service on the same multicast group also proves membership.
+        let mut foreign_query = Message::new(0, MessageType::Query, OpCode::Query);
+        let mut q = Query::new();
+        q.set_query_class(DNSClass::IN);
+        q.set_query_type(RecordType::PTR);
+        q.set_name(other_service.clone());
+        foreign_query.add_query(q);
+        let foreign_query_bytes = foreign_query.to_vec().expect("encode foreign query");
+        match handle_msg(&foreign_query_bytes, &our_service, IP::Ipv4) {
+            Some(MdnsMsg::Response(IP::Ipv4, peers)) => assert!(peers.is_empty()),
+            other => panic!(
+                "expected empty IPv4 response for foreign query, got {:?}",
+                other.is_some()
+            ),
+        }
+
+        // A response for another service also counts as heard for its family.
+        let mut foreign_resp = Message::new(0, MessageType::Response, OpCode::Query);
+        let peer_name = Name::from_str("peer1")
+            .and_then(|n| n.append_domain(&other_service))
+            .expect("peer name");
+        let target = Name::from_str("peer1-1.local.").expect("target");
+        foreign_resp.add_answer(Record::from_rdata(
+            peer_name,
+            0,
+            RData::SRV(rdata::SRV::new(0, 0, 1, target)),
+        ));
+        let foreign_resp_bytes = foreign_resp.to_vec().expect("encode foreign response");
+        match handle_msg(&foreign_resp_bytes, &our_service, IP::Ipv6) {
+            Some(MdnsMsg::Response(IP::Ipv6, peers)) => assert!(peers.is_empty()),
+            other => panic!(
+                "expected empty IPv6 response for foreign response, got {:?}",
+                other.is_some()
+            ),
+        }
+
+        // A malformed packet is ignored.
+        assert!(handle_msg(&[0u8; 4], &our_service, IP::Ipv4).is_none());
+    }
 }

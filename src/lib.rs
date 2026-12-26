@@ -326,6 +326,10 @@ impl Discoverer {
     /// Note that the product τ•φ must be greater than 1 for the rate limiting to work correctly.
     /// For human interactive applications it is recommended to set τ=0.7s and φ=2.5 (see [Discoverer::new_interactive]).
     ///
+    /// At 200 ms or less, the silence limit can reach zero, and then each node answers in each
+    /// round. A short cadence can also make a worst-case round longer than the peer grace period,
+    /// so a healthy peer can be dropped.
+    ///
     /// The default is 10 seconds.
     pub fn with_cadence(mut self, tau: Duration) -> Self {
         self.tau = tau;
@@ -398,16 +402,20 @@ impl Discoverer {
                 service_name: service_name.clone(),
             })?;
 
+        Ok(self.start(handle, sockets, service_name))
+    }
+
+    fn start(self, handle: &Handle, sockets: Sockets, service_name: Name) -> DropGuard {
         let rt = AcTokio::from_handle("swarm-discovery", handle.clone());
         let SupervisionRef { me, handle } = rt.spawn_actor("guardian", move |ctx| {
             guardian::guardian(ctx, self, sockets, service_name)
         });
 
-        Ok(DropGuard {
+        DropGuard {
             task: Some(handle),
             aref: me,
             _rt: rt,
-        })
+        }
     }
 }
 
@@ -512,6 +520,524 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use tokio::sync::mpsc;
+
+    #[cfg(target_os = "linux")]
+    fn disable_multicast_all_v4(socket: &tokio::net::UdpSocket) {
+        socket2::SockRef::from(socket)
+            .set_multicast_all_v4(false)
+            .expect("disable IP_MULTICAST_ALL");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn disable_multicast_all_v4(_socket: &tokio::net::UdpSocket) {}
+
+    #[cfg(target_os = "linux")]
+    fn disable_multicast_all_v6(socket: &tokio::net::UdpSocket) {
+        socket2::SockRef::from(socket)
+            .set_multicast_all_v6(false)
+            .expect("disable IPV6_MULTICAST_ALL");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn disable_multicast_all_v6(_socket: &tokio::net::UdpSocket) {}
+
+    /// An unsolicited announcement has no query family, so a node with both sockets open must
+    /// announce on IPv6 as well as IPv4.
+    #[tokio::test]
+    async fn an_announcement_reaches_ipv6_when_both_families_are_open() {
+        let (Some(reader_v6), Some(writer_v6)) =
+            (socket::socket_v6_for_test(), socket::socket_v6_for_test())
+        else {
+            eprintln!("skipping test: no IPv6 multicast interface available");
+            return;
+        };
+        let handle = Handle::current();
+        let service = format!("annv6{}", std::process::id());
+        let service_name =
+            Name::from_str(&format!("_{service}._udp.local.")).expect("a service name");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let reader_sockets = Sockets::from_parts_for_test(None, Some(reader_v6), Vec::new());
+        let _reader = Discoverer::new(service.clone(), "reader".to_owned())
+            .with_cadence(Duration::from_secs(60))
+            .with_callback(move |peer, record| {
+                if peer == "writer" && !record.addrs().is_empty() {
+                    tx.send(()).ok();
+                }
+            })
+            .start(&handle, reader_sockets, service_name.clone());
+
+        let writer_sockets = Sockets::from_parts_for_test(
+            Some(socket::socket_v4(None).expect("v4 socket")),
+            Some(writer_v6),
+            Vec::new(),
+        );
+        let _writer = Discoverer::new(service, "writer".to_owned())
+            .with_cadence(Duration::from_secs(60))
+            .with_addrs(1, [IpAddr::from([192, 0, 2, 2])])
+            .start(&handle, writer_sockets, service_name);
+
+        let heard = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert!(
+            matches!(heard, Ok(Some(()))),
+            "IPv6 reader did not hear announcement from dual-stack writer within 2 s"
+        );
+    }
+    /// A record that keeps changing faster than the announce delay must still be announced.
+    #[tokio::test]
+    async fn a_record_that_changes_rapidly_is_still_announced() {
+        let handle = Handle::current();
+        let service = format!("churn{}", std::process::id());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let loopback = vec![Ipv4Addr::LOCALHOST];
+
+        // Long cadence so neither node sends a query during the test; every packet is an announcement.
+        let _reader = Discoverer::new(service.clone(), "reader".to_owned())
+            .with_ip_class(IpClass::V4Only)
+            .with_multicast_interfaces_v4(loopback.clone())
+            .with_cadence(Duration::from_secs(60))
+            .with_callback(move |peer, record| {
+                if peer == "writer" && !record.addrs().is_empty() {
+                    tx.send(()).ok();
+                }
+            })
+            .spawn(&handle)
+            .expect("reader starts");
+
+        let writer = Discoverer::new(service, "writer".to_owned())
+            .with_ip_class(IpClass::V4Only)
+            .with_multicast_interfaces_v4(loopback)
+            .with_cadence(Duration::from_secs(60))
+            .spawn(&handle)
+            .expect("writer starts");
+
+        // Let the initial empty announcement fire while the writer has no address yet.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        writer.add(1, vec![IpAddr::from([192, 0, 2, 2])]);
+        let mut heard = false;
+        for i in 0..100u32 {
+            writer
+                .set_txt_attribute("seq".to_owned(), Some(i.to_string()))
+                .expect("valid txt");
+            if rx.try_recv().is_ok() {
+                heard = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            heard,
+            "a record updated every 5 ms was not announced within 500 ms"
+        );
+    }
+
+    /// Traffic on IPv6 must not hide that IPv4 lost its multicast group membership.
+    #[tokio::test]
+    async fn a_node_that_lost_ipv4_hears_again_despite_ipv6_traffic() {
+        let (Some(reader_v6), Some(peer_v6)) =
+            (socket::socket_v6_for_test(), socket::socket_v6_for_test())
+        else {
+            eprintln!("skipping test: no IPv6 multicast interface available");
+            return;
+        };
+        let handle = Handle::current();
+        let service = format!("v4deaf{}", std::process::id());
+        let service_name =
+            Name::from_str(&format!("_{service}._udp.local.")).expect("a service name");
+        let (sender, mut heard) = mpsc::unbounded_channel();
+        let sockets = Sockets::from_parts_for_test(
+            Some(socket::socket_v4(None).expect("v4 socket")),
+            Some(reader_v6),
+            Vec::new(),
+        );
+        let _reader = Discoverer::new_interactive(service.clone(), "reader".to_owned())
+            .with_callback(move |peer, record| {
+                if !record.addrs().is_empty() {
+                    sender.send(peer.to_owned()).ok();
+                }
+            })
+            .start(&handle, sockets.clone(), service_name.clone());
+        let socket_v4 = sockets.v4().expect("an IPv4 socket");
+        disable_multicast_all_v4(&socket_v4);
+        socket_v4
+            .leave_multicast_v4(socket::MDNS_IPV4, Ipv4Addr::UNSPECIFIED)
+            .expect("reader leaves IPv4 group");
+
+        let v6_sockets = Sockets::from_parts_for_test(None, Some(peer_v6), Vec::new());
+        let _v6_peer = Discoverer::new_interactive(service.clone(), "v6peer".to_owned())
+            .with_cadence(Duration::from_millis(500))
+            .with_addrs(1, [IpAddr::from(Ipv6Addr::LOCALHOST)])
+            .start(&handle, v6_sockets, service_name);
+
+        let _v4_writer = Discoverer::new_interactive(service, "v4writer".to_owned())
+            .with_ip_class(IpClass::V4Only)
+            .with_addrs(1, [IpAddr::from([192, 0, 2, 2])])
+            .spawn(&handle)
+            .expect("v4 writer starts");
+
+        let mut saw_v6 = false;
+        let mut saw_v4 = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        while !(saw_v6 && saw_v4) {
+            let Ok(Some(peer)) = tokio::time::timeout_at(deadline, heard.recv()).await else {
+                break;
+            };
+            if peer == "v6peer" {
+                saw_v6 = true;
+            } else if peer == "v4writer" {
+                saw_v4 = true;
+            }
+        }
+        assert!(saw_v6, "reader did not hear IPv6 traffic in the test");
+        assert!(
+            saw_v4,
+            "reader with lost IPv4 group did not hear IPv4 writer while IPv6 traffic arrived"
+        );
+    }
+
+    /// Traffic on IPv6 must not hide that a named IPv4 interface lost its multicast group
+    /// membership.
+    #[tokio::test]
+    async fn a_node_that_lost_named_ipv4_interface_hears_again_despite_ipv6_traffic() {
+        let (Some(reader_v6), Some(peer_v6)) =
+            (socket::socket_v6_for_test(), socket::socket_v6_for_test())
+        else {
+            eprintln!("skipping test: no IPv6 multicast interface available");
+            return;
+        };
+        let handle = Handle::current();
+        let service = format!("v4ifdeaf{}", std::process::id());
+        let service_name =
+            Name::from_str(&format!("_{service}._udp.local.")).expect("a service name");
+        let loopback = vec![Ipv4Addr::LOCALHOST];
+        let (sender, mut heard) = mpsc::unbounded_channel();
+        let sockets = Sockets::from_parts_for_test(
+            Some(socket::socket_v4(None).expect("v4 socket")),
+            Some(reader_v6),
+            loopback.clone(),
+        );
+        let _reader = Discoverer::new_interactive(service.clone(), "reader".to_owned())
+            .with_callback(move |peer, record| {
+                if !record.addrs().is_empty() {
+                    sender.send(peer.to_owned()).ok();
+                }
+            })
+            .start(&handle, sockets.clone(), service_name.clone());
+        let socket_v4 = sockets.v4().expect("an IPv4 socket");
+        disable_multicast_all_v4(&socket_v4);
+        socket_v4
+            .leave_multicast_v4(socket::MDNS_IPV4, Ipv4Addr::LOCALHOST)
+            .expect("reader leaves named IPv4 interface group");
+        let _ = socket_v4.leave_multicast_v4(socket::MDNS_IPV4, Ipv4Addr::UNSPECIFIED);
+
+        let v6_sockets = Sockets::from_parts_for_test(None, Some(peer_v6), Vec::new());
+        let _v6_peer = Discoverer::new_interactive(service.clone(), "v6peer".to_owned())
+            .with_cadence(Duration::from_millis(200))
+            .with_addrs(1, [IpAddr::from(Ipv6Addr::LOCALHOST)])
+            .start(&handle, v6_sockets, service_name);
+
+        let _v4_writer = Discoverer::new_interactive(service, "v4writer".to_owned())
+            .with_ip_class(IpClass::V4Only)
+            .with_multicast_interfaces_v4(loopback)
+            .with_addrs(1, [IpAddr::from([192, 0, 2, 2])])
+            .spawn(&handle)
+            .expect("v4 writer starts");
+
+        let mut saw_v6 = false;
+        let mut saw_v4 = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        while !(saw_v6 && saw_v4) {
+            let Ok(Some(peer)) = tokio::time::timeout_at(deadline, heard.recv()).await else {
+                break;
+            };
+            if peer == "v6peer" {
+                saw_v6 = true;
+            } else if peer == "v4writer" {
+                saw_v4 = true;
+            }
+        }
+        assert!(saw_v6, "reader did not hear IPv6 traffic in the test");
+        assert!(
+            sockets.refresh_count(socket::IP::Ipv4) >= 1,
+            "expected IPv4 multicast refresh before recovery"
+        );
+        assert!(
+            saw_v4,
+            "reader with lost named IPv4 interface group did not hear IPv4 writer while IPv6 traffic arrived"
+        );
+    }
+
+    /// Traffic on IPv4 must not hide that IPv6 lost its multicast group membership when default
+    /// multicast interfaces are used.
+    #[tokio::test]
+    async fn a_node_that_lost_ipv6_hears_again_despite_ipv4_traffic() {
+        let (Some((reader_v6, reader_v6_iface)), Some(writer_v6)) =
+            (socket::socket_v6_for_test(), socket::socket_v6_for_test())
+        else {
+            eprintln!("skipping test: no IPv6 multicast interface available");
+            return;
+        };
+        let handle = Handle::current();
+        let service = format!("v6deaf{}", std::process::id());
+        let service_name =
+            Name::from_str(&format!("_{service}._udp.local.")).expect("a service name");
+        let (sender, mut heard) = mpsc::unbounded_channel();
+        let sockets = Sockets::from_parts_for_test(
+            Some(socket::socket_v4(None).expect("v4 socket")),
+            Some((reader_v6, reader_v6_iface)),
+            Vec::new(),
+        );
+        let _reader = Discoverer::new_interactive(service.clone(), "reader".to_owned())
+            .with_callback(move |peer, record| {
+                if !record.addrs().is_empty() {
+                    sender.send(peer.to_owned()).ok();
+                }
+            })
+            .start(&handle, sockets.clone(), service_name.clone());
+        let socket_v6 = sockets.v6().expect("an IPv6 socket");
+        disable_multicast_all_v6(&socket_v6);
+        socket_v6
+            .leave_multicast_v6(&socket::MDNS_IPV6, reader_v6_iface)
+            .expect("reader leaves IPv6 group");
+
+        let _v4_peer = Discoverer::new_interactive(service.clone(), "v4peer".to_owned())
+            .with_ip_class(IpClass::V4Only)
+            .with_cadence(Duration::from_millis(500))
+            .with_addrs(1, [IpAddr::from([192, 0, 2, 1])])
+            .spawn(&handle)
+            .expect("v4 peer starts");
+
+        let v6_sockets = Sockets::from_parts_for_test(None, Some(writer_v6), Vec::new());
+        let _v6_writer = Discoverer::new_interactive(service, "v6writer".to_owned())
+            .with_addrs(1, [IpAddr::from(Ipv6Addr::LOCALHOST)])
+            .start(&handle, v6_sockets, service_name);
+
+        let mut saw_v4 = false;
+        let mut saw_v6 = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        while !(saw_v4 && saw_v6) {
+            let Ok(Some(peer)) = tokio::time::timeout_at(deadline, heard.recv()).await else {
+                break;
+            };
+            if peer == "v4peer" {
+                saw_v4 = true;
+            } else if peer == "v6writer" {
+                saw_v6 = true;
+            }
+        }
+        assert!(saw_v4, "reader did not hear IPv4 traffic in the test");
+        assert!(
+            saw_v6,
+            "reader with lost IPv6 group did not hear IPv6 writer while IPv4 traffic arrived"
+        );
+    }
+
+    /// A node whose IPv6 socket sends probes that do not loop back refreshes IPv6 after
+    /// `DEAF_PROBES` unheard probes; that refresh must not keep restarting unsolicited announcements.
+    #[tokio::test]
+    async fn a_refresh_on_a_silent_family_does_not_restart_announcements() {
+        use hickory_proto::{
+            op::{Message, MessageType, OpCode},
+            rr::{rdata, RData, Record},
+        };
+
+        // Bind IPv6 to an ephemeral port (!= 5353) so outgoing queries succeed on ff02::fb:5353
+        // while the socket never receives them back on any OS or virtual bridge.
+        let Some(v6) = socket::socket_v6_for_test_on_port(0) else {
+            eprintln!("skipping test: no IPv6 multicast interface available");
+            return;
+        };
+        let handle = Handle::current();
+        let service = format!("silentfam{}", std::process::id());
+        let service_name =
+            Name::from_str(&format!("_{service}._udp.local.")).expect("a service name");
+        let loopback = vec![Ipv4Addr::LOCALHOST];
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let _reader = Discoverer::new(service.clone(), "reader".to_owned())
+            .with_ip_class(IpClass::V4Only)
+            .with_multicast_interfaces_v4(loopback.clone())
+            .with_cadence(Duration::from_secs(60))
+            .with_callback(move |peer, record| {
+                if peer == "writer" && !record.addrs().is_empty() {
+                    tx.send(()).ok();
+                }
+            })
+            .spawn(&handle)
+            .expect("reader starts");
+
+        // Suppress query responses on IPv4 with response-only packets (no queries) so the writer
+        // sends its own queries on both IPv4 and IPv6 while staying silent within its silence limit.
+        let mut packets = Vec::new();
+        for chunk in (0..30usize).collect::<Vec<_>>().chunks(10) {
+            let mut msg = Message::new(0, MessageType::Response, OpCode::Query);
+            for id in chunk {
+                let name = Name::from_str(&format!("crowd{id}"))
+                    .and_then(|n| n.append_domain(&service_name))
+                    .expect("crowd name");
+                let target = Name::from_str(&format!("crowd{id}-1.local.")).expect("target");
+                msg.add_answer(Record::from_rdata(
+                    name,
+                    0,
+                    RData::SRV(rdata::SRV::new(0, 0, 1, target.clone())),
+                ));
+                msg.add_additional(Record::from_rdata(
+                    target,
+                    0,
+                    RData::A(rdata::A(Ipv4Addr::new(192, 0, 2, 1))),
+                ));
+            }
+            packets.push(msg.to_vec().expect("encode crowd"));
+        }
+        let suppressor_sock = socket::socket_v4(Some(Ipv4Addr::LOCALHOST)).expect("loopback sock");
+        let suppressor = tokio::spawn(async move {
+            loop {
+                for pkt in &packets {
+                    let _ = suppressor_sock
+                        .send_to(pkt, (socket::MDNS_IPV4, socket::MDNS_PORT))
+                        .await;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        });
+
+        let writer_sockets = Sockets::from_parts_for_test(
+            Some(socket::socket_v4(None).expect("v4 socket")),
+            Some(v6),
+            loopback,
+        );
+        let _writer = Discoverer::new_interactive(service, "writer".to_owned())
+            .with_cadence(Duration::from_millis(150))
+            .with_addrs(1, [IpAddr::from([192, 0, 2, 2])])
+            .start(&handle, writer_sockets.clone(), service_name);
+
+        // Wait for the two initial announcements (at 20 ms and ~1.02 s) to finish.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        while rx.try_recv().is_ok() {}
+
+        let refreshes_before = writer_sockets.refresh_count(socket::IP::Ipv6);
+
+        // For 4 s (well under the 8.9 s silence limit for 30 peers), IPv6 refreshes at least once.
+        let mut extra_announcements = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while let Ok(Some(())) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            extra_announcements += 1;
+        }
+        suppressor.abort();
+
+        let refreshes_during = writer_sockets.refresh_count(socket::IP::Ipv6) - refreshes_before;
+        assert!(
+            refreshes_during >= 1,
+            "expected at least one IPv6 multicast refresh during the 4 s observation window"
+        );
+        assert_eq!(
+            extra_announcements, 0,
+            "refreshing a silent family {refreshes_during} times triggered {extra_announcements} extra announcements"
+        );
+    }
+
+    /// A writer that lost its multicast membership is still heard by a later reader and recovers
+    /// membership without needing refresh to restart unsolicited announcements.
+    #[tokio::test]
+    async fn a_writer_that_lost_multicast_is_still_heard_and_recovers() {
+        let handle = Handle::current();
+        let service = format!("deafwr{}", std::process::id());
+        let service_name =
+            Name::from_str(&format!("_{service}._udp.local.")).expect("a service name");
+        let (writer_tx, mut writer_heard) = mpsc::unbounded_channel();
+        let writer_sockets = Sockets::new(IpClass::V4Only, Vec::new()).expect("v4 socket");
+        let _writer = Discoverer::new_interactive(service.clone(), "writer".to_owned())
+            .with_addrs(1, [IpAddr::from([192, 0, 2, 2])])
+            .with_callback(move |peer, record| {
+                if !record.addrs().is_empty() {
+                    writer_tx.send(peer.to_owned()).ok();
+                }
+            })
+            .start(&handle, writer_sockets.clone(), service_name);
+        let writer_v4 = writer_sockets.v4().expect("writer v4 socket");
+        disable_multicast_all_v4(&writer_v4);
+        writer_v4
+            .leave_multicast_v4(socket::MDNS_IPV4, Ipv4Addr::UNSPECIFIED)
+            .expect("writer leaves IPv4 group");
+
+        // Let the writer's initial two announcements pass before the reader joins.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        let (reader_tx, mut reader_heard) = mpsc::unbounded_channel();
+        let _reader = Discoverer::new_interactive(service, "reader".to_owned())
+            .with_ip_class(IpClass::V4Only)
+            .with_addrs(1, [IpAddr::from([192, 0, 2, 3])])
+            .with_callback(move |peer, record| {
+                if !record.addrs().is_empty() {
+                    reader_tx.send(peer.to_owned()).ok();
+                }
+            })
+            .spawn(&handle)
+            .expect("reader starts");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut reader_saw_writer = false;
+        let mut writer_saw_reader = false;
+        while !(reader_saw_writer && writer_saw_reader) {
+            tokio::select! {
+                res = tokio::time::timeout_at(deadline, reader_heard.recv()), if !reader_saw_writer => {
+                    match res {
+                        Ok(Some(peer)) if peer == "writer" => reader_saw_writer = true,
+                        Ok(Some(_)) => {}
+                        _ => break,
+                    }
+                }
+                res = tokio::time::timeout_at(deadline, writer_heard.recv()), if !writer_saw_reader => {
+                    match res {
+                        Ok(Some(peer)) if peer == "reader" => writer_saw_reader = true,
+                        Ok(Some(_)) => {}
+                        _ => break,
+                    }
+                }
+            }
+        }
+        assert!(reader_saw_writer, "reader did not hear the deaf writer");
+        assert!(
+            writer_saw_reader,
+            "deaf writer did not recover its group and hear the reader"
+        );
+    }
+
+    /// A change of the network can end the membership of a socket in the multicast group, and the socket gives no
+    /// error. The node hears nothing from then on, not even its own queries.
+    #[tokio::test]
+    async fn a_node_that_lost_the_multicast_group_hears_again() {
+        let handle = Handle::current();
+        let service = format!("lost{}", std::process::id());
+        let service_name =
+            Name::from_str(&format!("_{service}._udp.local.")).expect("a service name");
+        let (sender, mut heard) = mpsc::unbounded_channel();
+        let sockets = Sockets::new(IpClass::V4Only, Vec::new()).expect("the sockets");
+        let _reader = Discoverer::new_interactive(service.clone(), "reader".to_owned())
+            .with_callback(move |peer, _| {
+                sender.send(peer.to_owned()).ok();
+            })
+            .start(&handle, sockets.clone(), service_name);
+        let socket = sockets.v4().expect("an IPv4 socket");
+        disable_multicast_all_v4(&socket);
+        socket
+            .leave_multicast_v4(socket::MDNS_IPV4, Ipv4Addr::UNSPECIFIED)
+            .expect("the reader leaves the group");
+
+        let _writer = Discoverer::new_interactive(service, "writer".to_owned())
+            .with_ip_class(IpClass::V4Only)
+            .with_addrs(1, [IpAddr::from([192, 0, 2, 2])])
+            .spawn(&handle)
+            .expect("the writer starts");
+
+        let first = tokio::time::timeout(Duration::from_secs(10), heard.recv()).await;
+        assert_eq!(
+            first.ok().flatten().as_deref(),
+            Some("writer"),
+            "a node that lost the group did not hear the writer within 10 s"
+        );
+    }
 
     #[tokio::test]
     async fn test_change_addresses() {
