@@ -304,9 +304,11 @@ impl Announcer {
         let Some(response) = response.filter(|_| self.left > 0) else {
             return;
         };
-        sockets.send_msg(response, Mode::All).await;
+        let sent = sockets.send_msg(response, Mode::All).await;
         self.last = Some(Instant::now());
-        self.left -= 1;
+        if sent.v4 || sent.v6 {
+            self.left -= 1;
+        }
         if self.left > 0 {
             self.schedule(me);
         }
@@ -444,9 +446,11 @@ pub async fn sender(
                     }
                     MdnsMsg::Timeout(count) if count == timeout_count => {
                         if let Some(response) = &response {
-                            sockets.send_msg(response, mode).await;
-                            last_answer = Instant::now();
-                            has_responded = true;
+                            let sent = sockets.send_msg(response, mode).await;
+                            if sent.v4 || sent.v6 {
+                                last_answer = Instant::now();
+                                has_responded = true;
+                            }
                         }
                         break;
                     }
@@ -959,6 +963,234 @@ mod tests {
         assert!(
             waited <= tau * (PROBE_INTERVAL_ROUNDS + 1) + Duration::from_millis(250),
             "next tick arrived too late after {waited:?}"
+        );
+    }
+
+    fn spawn_announce_sink() -> (
+        acto::AcTokio,
+        ActoRef<MdnsMsg>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) {
+        use acto::ActoRuntime;
+        let runtime =
+            acto::AcTokio::from_handle("announce-test", tokio::runtime::Handle::current());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let actor = runtime.spawn_actor(
+            "sink",
+            move |mut ctx: ActoCell<MdnsMsg, AcTokioRuntime>| async move {
+                while let ActoInput::Message(msg) = ctx.recv().await {
+                    if matches!(msg, MdnsMsg::Announce) {
+                        let _ = tx.send(());
+                    }
+                }
+            },
+        );
+        (runtime, actor.me, rx)
+    }
+
+    #[tokio::test]
+    async fn announcer_retries_at_announce_interval_when_sends_fail_then_finishes_on_recovery() {
+        let (_rt, me, mut rx) = spawn_announce_sink();
+        let failing_v6 = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind v4");
+        let failing_sockets = Sockets::from_parts_for_test(None, Some((failing_v6, 0)), Vec::new());
+        let working_sockets = Sockets::from_parts_for_test(
+            Some(crate::socket::socket_v4(None).expect("v4 socket")),
+            None,
+            vec![std::net::Ipv4Addr::LOCALHOST],
+        );
+
+        let service_name = Name::from_str("_annfail._udp.local.").expect("service");
+        let discoverer = Discoverer::new("annfail".to_owned(), "peer1".to_owned())
+            .with_addrs(1, [IpAddr::from([192, 0, 2, 1])]);
+        let response = make_response(&discoverer, &service_name).expect("response message");
+
+        let mut announcer = Announcer::default();
+        announcer.restart(me.clone());
+
+        // Phase 1: 5 s of failed sends must pace at ANNOUNCE_INTERVAL (<= 6 tries) and keep left untouched.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut failed_tries = 0usize;
+        while let Ok(Some(())) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            announcer
+                .announce(Some(&response), &failing_sockets, me.clone())
+                .await;
+            failed_tries += 1;
+        }
+        assert!(
+            (4..=6).contains(&failed_tries),
+            "expected 4..=6 paced retries during 5 s of failed sends, got {failed_tries}"
+        );
+        assert_eq!(
+            announcer.left, ANNOUNCEMENTS,
+            "failed sends must not decrement remaining announcements"
+        );
+
+        // Phase 2: once sends succeed, emit ANNOUNCEMENTS=2 packets ~1 s apart and stop.
+        let mut sent_times = Vec::new();
+        for _ in 0..ANNOUNCEMENTS {
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("announcement tick after recovery")
+                .expect("sink alive");
+            announcer
+                .announce(Some(&response), &working_sockets, me.clone())
+                .await;
+            sent_times.push(Instant::now());
+        }
+        assert_eq!(announcer.left, 0);
+        let gap = sent_times[1].saturating_duration_since(sent_times[0]);
+        assert!(
+            gap >= ANNOUNCE_INTERVAL - Duration::from_millis(50),
+            "second announcement fired too early after {gap:?}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1200), rx.recv())
+                .await
+                .is_err(),
+            "announcer must stop scheduling once all announcements have been sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_forced_response_does_not_reset_answer_state() {
+        use acto::ActoRuntime;
+        use std::collections::HashMap;
+        use std::net::Ipv4Addr;
+
+        // tau = 700 ms, phi = 4.0 -> cutoff = 3; swarm_size = 9 -> ratio = 3:
+        // silence_limit = 4200 ms, response interval = 300 ms, extra_delay (if has_responded) = 300 ms,
+        // and minimum query wait = tau = 700 ms.
+        let tau = Duration::from_millis(700);
+        let phi = 4.0f32;
+        let cutoff = 3usize;
+        let swarm_size = 9usize;
+        let limit = silence_limit(tau, cutoff as u32, swarm_size);
+        assert_eq!(limit, Duration::from_millis(4200));
+
+        let service = format!("failresp{}", std::process::id());
+        let service_name = Name::from_str(&format!("_{service}._udp.local.")).expect("service");
+        let runtime =
+            acto::AcTokio::from_handle("fail-resp-test", tokio::runtime::Handle::current());
+        let updater_ref = runtime
+            .spawn_actor(
+                "updater-sink",
+                |mut ctx: ActoCell<updater::Input, AcTokioRuntime>| async move {
+                    while let ActoInput::Message(_) = ctx.recv().await {}
+                },
+            )
+            .me;
+
+        let count = 8usize;
+        let mut senders = Vec::with_capacity(count);
+        let mut expected_peers = Vec::with_capacity(count);
+        for i in 0..count {
+            let peer_id = format!("self{i}");
+            expected_peers.push(peer_id.clone());
+            let failing_v6 = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind v4");
+            let sockets = Sockets::from_parts_for_test(
+                Some(crate::socket::socket_v4(None).expect("v4 socket")),
+                Some((failing_v6, 0)),
+                vec![Ipv4Addr::LOCALHOST],
+            );
+            let discoverer = Discoverer::new(service.clone(), peer_id)
+                .with_cadence(tau)
+                .with_response_rate(phi)
+                .with_addrs(1, [IpAddr::from([192, 0, 2, 1])]);
+            let upd = updater_ref.clone();
+            let sn = service_name.clone();
+            let actor = runtime.spawn_actor(&format!("sender-{i}"), move |ctx| {
+                sender(ctx, sockets, upd, discoverer, sn)
+            });
+            actor.me.send(MdnsMsg::SizeUpdate(swarm_size));
+            senders.push(actor);
+        }
+
+        let crowd = || -> BTreeMap<String, Peer> {
+            (0..cutoff)
+                .map(|j| (format!("crowd{j}"), Peer::new()))
+                .collect()
+        };
+
+        // Keep all actors suppressed via failing-V6 queries until just past silence_limit.
+        let start = Instant::now();
+        while start.elapsed() < limit - Duration::from_millis(200) {
+            for s in &senders {
+                s.me.send(MdnsMsg::QueryV6);
+                s.me.send(MdnsMsg::Response(IP::Ipv4, crowd()));
+            }
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+        let target_past_limit = start + limit + Duration::from_millis(150);
+        if let Some(rem) = target_past_limit.checked_duration_since(Instant::now()) {
+            tokio::time::sleep(rem).await;
+        }
+
+        let listener = crate::socket::socket_v4(None).expect("listener v4");
+        let _ = listener.join_multicast_v4(crate::socket::MDNS_IPV4, Ipv4Addr::LOCALHOST);
+
+        // Trigger a forced response on V6 (which fails on every actor).
+        for s in &senders {
+            s.me.send(MdnsMsg::QueryV6);
+            s.me.send(MdnsMsg::Response(IP::Ipv4, crowd()));
+        }
+        // Wait > max response wait (300 ms) so every failed send has finished,
+        // and < min query wait (tau = 700 ms) so no actor starts its own Mode::Any query.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+
+        let mut buf = [0u8; 1500];
+        while listener.try_recv_from(&mut buf).is_ok() {}
+
+        // Trigger a V4 round with >= cutoff peer responses: every actor must still answer
+        // (last_answer was not reset) and without extra_delay (has_responded was not set).
+        let t_v4 = Instant::now();
+        for s in &senders {
+            s.me.send(MdnsMsg::QueryV4);
+            s.me.send(MdnsMsg::Response(IP::Ipv4, crowd()));
+        }
+
+        let mut latencies: HashMap<String, Duration> = HashMap::new();
+        // Shorter than min query wait (tau = 700 ms) so suppressed actors cannot start their own
+        // Mode::Any query before the window closes, while giving both fixed ([0, 300 ms)) and
+        // extra_delay ([300, 600 ms)) responses time to arrive.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(650);
+        while latencies.len() < count {
+            let Ok(Ok((len, _))) =
+                tokio::time::timeout_at(deadline, listener.recv_from(&mut buf)).await
+            else {
+                break;
+            };
+            let Ok(packet) = Message::from_vec(&buf[..len]) else {
+                continue;
+            };
+            for answer in &packet.answers {
+                if answer.name.base_name() == service_name {
+                    if let Some(label) = answer.name.iter().next() {
+                        if let Ok(peer) = std::str::from_utf8(label) {
+                            if expected_peers.iter().any(|p| p == peer) {
+                                latencies
+                                    .entry(peer.to_owned())
+                                    .or_insert_with(|| t_v4.elapsed());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            latencies.len(),
+            count,
+            "failed forced response must not reset last_answer; only {}/{count} actors answered on the next round",
+            latencies.len()
+        );
+        let min_latency = latencies.values().copied().min().expect("non-empty");
+        assert!(
+            min_latency < Duration::from_millis(280),
+            "failed forced response must not set has_responded (extra_delay = 300 ms); min latency was {min_latency:?}"
         );
     }
 }
