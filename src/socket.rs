@@ -4,7 +4,10 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+    },
 };
 use thiserror::Error;
 use tokio::net::UdpSocket;
@@ -251,11 +254,28 @@ pub fn socket_v6() -> Result<UdpSocket, SocketError> {
 }
 
 #[derive(Clone, Debug)]
+struct InterfaceSocketV4 {
+    socket: Arc<UdpSocket>,
+    send_failing: Arc<AtomicBool>,
+}
+
+impl InterfaceSocketV4 {
+    fn new(socket: UdpSocket) -> Self {
+        Self {
+            socket: Arc::new(socket),
+            send_failing: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Sockets {
     v4: Option<Arc<UdpSocket>>,
     v6: Option<Arc<UdpSocket>>,
     v6_iface: u32,
-    interface_sockets_v4: Arc<RwLock<HashMap<Ipv4Addr, Arc<UdpSocket>>>>,
+    interface_sockets_v4: Arc<RwLock<HashMap<Ipv4Addr, InterfaceSocketV4>>>,
+    v4_send_failing: Arc<AtomicBool>,
+    v6_send_failing: Arc<AtomicBool>,
     #[cfg(test)]
     refreshes_v4: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -270,7 +290,7 @@ impl Sockets {
             match socket_v4(Some(*addr)) {
                 Ok(socket) => {
                     tracing::debug!("Created interface-specific socket for {}", addr);
-                    interface_sockets_v4.insert(*addr, Arc::new(socket));
+                    interface_sockets_v4.insert(*addr, InterfaceSocketV4::new(socket));
                 }
                 Err(e) => {
                     tracing::warn!("Failed to create interface socket for {}: {}", addr, e);
@@ -286,6 +306,8 @@ impl Sockets {
                     v6: socket_v6().ok().map(Arc::new),
                     v6_iface: 0,
                     interface_sockets_v4: interface_sockets_v4.clone(),
+                    v4_send_failing: Arc::new(AtomicBool::new(false)),
+                    v6_send_failing: Arc::new(AtomicBool::new(false)),
                     #[cfg(test)]
                     refreshes_v4: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     #[cfg(test)]
@@ -307,6 +329,8 @@ impl Sockets {
                     .transpose()?,
                 v6_iface: 0,
                 interface_sockets_v4: interface_sockets_v4.clone(),
+                v4_send_failing: Arc::new(AtomicBool::new(false)),
+                v6_send_failing: Arc::new(AtomicBool::new(false)),
                 #[cfg(test)]
                 refreshes_v4: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 #[cfg(test)]
@@ -328,7 +352,7 @@ impl Sockets {
         let mut interface_sockets_v4 = HashMap::new();
         for addr in &multicast_interfaces {
             if let Ok(socket) = socket_v4(Some(*addr)) {
-                interface_sockets_v4.insert(*addr, Arc::new(socket));
+                interface_sockets_v4.insert(*addr, InterfaceSocketV4::new(socket));
             }
         }
         let (v6, v6_iface) = match v6 {
@@ -340,6 +364,8 @@ impl Sockets {
             v6,
             v6_iface,
             interface_sockets_v4: Arc::new(RwLock::new(interface_sockets_v4)),
+            v4_send_failing: Arc::new(AtomicBool::new(false)),
+            v6_send_failing: Arc::new(AtomicBool::new(false)),
             refreshes_v4: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             refreshes_v6: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
@@ -461,7 +487,7 @@ impl Sockets {
             match interfaces.entry(addr) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     tracing::info!("Added interface {} for multicast", addr);
-                    entry.insert(Arc::new(socket));
+                    entry.insert(InterfaceSocketV4::new(socket));
                     self.join_group_on_main_v4(addr);
                 }
                 std::collections::hash_map::Entry::Occupied(_) => {
@@ -494,10 +520,7 @@ impl Sockets {
     /// Get the socket for a specific IPv4 interface
     pub fn get_interface_socket_v4(&self, addr: Ipv4Addr) -> Option<Arc<UdpSocket>> {
         let interfaces = self.interface_sockets_v4.read().unwrap();
-        match interfaces.get(&addr) {
-            Some(sock) => Some(Arc::clone(sock)),
-            None => None,
-        }
+        interfaces.get(&addr).map(|iface| Arc::clone(&iface.socket))
     }
 
     /// Get all interface addresses that have sockets
@@ -581,9 +604,14 @@ impl Sockets {
             return false;
         };
         if let Err(e) = v4.send_to(bytes, (MDNS_IPV4, MDNS_PORT)).await {
-            tracing::warn!("error sending mDNS: {}", e);
+            if !self.v4_send_failing.swap(true, Ordering::Relaxed) {
+                tracing::warn!("error sending mDNS: {}", e);
+            } else {
+                tracing::debug!("error sending mDNS: {}", e);
+            }
             false
         } else {
+            self.v4_send_failing.store(false, Ordering::Relaxed);
             tracing::debug!(
                 q = msg.queries.len(),
                 an = msg.answers.len(),
@@ -600,13 +628,14 @@ impl Sockets {
             return false;
         };
         if let Err(e) = v6.send_to(bytes, (MDNS_IPV6, MDNS_PORT)).await {
-            if secondary {
+            if secondary || self.v6_send_failing.swap(true, Ordering::Relaxed) {
                 tracing::debug!("error sending mDNS on IPv6: {}", e);
             } else {
                 tracing::warn!("error sending mDNS on IPv6: {}", e);
             }
             false
         } else {
+            self.v6_send_failing.store(false, Ordering::Relaxed);
             tracing::debug!(
                 q = msg.queries.len(),
                 an = msg.answers.len(),
@@ -623,10 +652,15 @@ impl Sockets {
 
         // Send on all IPv4 interface-specific sockets
         let interfaces = self.interface_sockets_v4.read().unwrap().clone();
-        for (addr, socket) in interfaces.iter() {
-            if let Err(e) = socket.send_to(bytes, (MDNS_IPV4, MDNS_PORT)).await {
-                tracing::error!("error sending mDNS on interface {}: {}", addr, e);
+        for (addr, iface) in interfaces.iter() {
+            if let Err(e) = iface.socket.send_to(bytes, (MDNS_IPV4, MDNS_PORT)).await {
+                if !iface.send_failing.swap(true, Ordering::Relaxed) {
+                    tracing::error!("error sending mDNS on interface {}: {}", addr, e);
+                } else {
+                    tracing::debug!("error sending mDNS on interface {}: {}", addr, e);
+                }
             } else {
+                iface.send_failing.store(false, Ordering::Relaxed);
                 tracing::debug!(
                     addr = %addr,
                     q = msg.queries.len(),
@@ -640,7 +674,17 @@ impl Sockets {
         }
 
         if sent_count == 0 {
-            tracing::error!("failed to send mDNS on any IPv4 interface in multi-interface mode");
+            if !self.v4_send_failing.swap(true, Ordering::Relaxed) {
+                tracing::error!(
+                    "failed to send mDNS on any IPv4 interface in multi-interface mode"
+                );
+            } else {
+                tracing::debug!(
+                    "failed to send mDNS on any IPv4 interface in multi-interface mode"
+                );
+            }
+        } else {
+            self.v4_send_failing.store(false, Ordering::Relaxed);
         }
         sent_count > 0
     }
@@ -817,11 +861,13 @@ mod tests {
             1,
             "IPv6 send failure must still warn when no IPv4 send succeeded"
         );
+        let v6_only_probe =
+            Sockets::from_parts_for_test(None, Some((failing_v6_socket().await, 0)), Vec::new());
         let probe_warns_only = Arc::new(AtomicUsize::new(0));
         let probe_sub_only =
             tracing_subscriber::Registry::default().with(WarnCounter(probe_warns_only.clone()));
         assert!(
-            !v6_only
+            !v6_only_probe
                 .send_probe(&msg, IP::Ipv6)
                 .with_subscriber(probe_sub_only)
                 .await
@@ -831,6 +877,85 @@ mod tests {
             1,
             "IPv6 probe failure must still warn when IPv4 is not open"
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_send_failures_log_once_until_recovery() {
+        let msg = Message::new(0, MessageType::Response, OpCode::Query);
+        let ok_bytes = msg.to_vec().expect("encode mDNS");
+        // Exceeds the maximum IPv4 UDP datagram size, so send_to fails on every OS.
+        let oversized = vec![0u8; 70_000];
+
+        // Default IPv4: 3 consecutive failures log once, recovery resets the state, next failure logs again.
+        let v4 = Sockets::from_parts_for_test(Some(socket_v4(None).expect("v4")), None, Vec::new());
+        let v4_warns = Arc::new(AtomicUsize::new(0));
+        let v4_sub = tracing_subscriber::Registry::default().with(WarnCounter(v4_warns.clone()));
+        async {
+            for _ in 0..3 {
+                assert!(!v4.send_v4(&oversized, &msg).await);
+            }
+            assert_eq!(
+                v4_warns.load(Ordering::Relaxed),
+                1,
+                "repeated IPv4 send failures must warn only on state change"
+            );
+            assert!(v4.send_v4(&ok_bytes, &msg).await);
+            assert!(!v4.send_v4(&oversized, &msg).await);
+            assert_eq!(
+                v4_warns.load(Ordering::Relaxed),
+                2,
+                "a new IPv4 outage after a successful send must warn again"
+            );
+        }
+        .with_subscriber(v4_sub)
+        .await;
+
+        // Multi-interface IPv4: 3 consecutive failures emit 1 per-interface + 1 summary error, not 6.
+        let multi = Sockets::from_parts_for_test(
+            Some(socket_v4(None).expect("v4")),
+            None,
+            vec![Ipv4Addr::LOCALHOST],
+        );
+        let multi_errs = Arc::new(AtomicUsize::new(0));
+        let multi_sub =
+            tracing_subscriber::Registry::default().with(WarnCounter(multi_errs.clone()));
+        async {
+            for _ in 0..3 {
+                assert!(!multi.send_msg_multi_interface_v4(&oversized, &msg).await);
+            }
+            assert_eq!(
+                multi_errs.load(Ordering::Relaxed),
+                2,
+                "repeated multi-interface failures must log once per interface plus summary"
+            );
+            assert!(multi.send_msg_multi_interface_v4(&ok_bytes, &msg).await);
+            assert!(!multi.send_msg_multi_interface_v4(&oversized, &msg).await);
+            assert_eq!(
+                multi_errs.load(Ordering::Relaxed),
+                4,
+                "a new multi-interface outage after recovery must log again"
+            );
+        }
+        .with_subscriber(multi_sub)
+        .await;
+
+        // Primary IPv6: 3 consecutive failures log once.
+        let v6_only =
+            Sockets::from_parts_for_test(None, Some((failing_v6_socket().await, 0)), Vec::new());
+        let v6_warns = Arc::new(AtomicUsize::new(0));
+        let v6_sub = tracing_subscriber::Registry::default().with(WarnCounter(v6_warns.clone()));
+        async {
+            for _ in 0..3 {
+                assert!(!v6_only.send_v6(&ok_bytes, &msg, false).await);
+            }
+            assert_eq!(
+                v6_warns.load(Ordering::Relaxed),
+                1,
+                "repeated primary IPv6 send failures must warn only on state change"
+            );
+        }
+        .with_subscriber(v6_sub)
+        .await;
     }
 
     /// Removing an interface must not race with `join_again` and leave a stale group membership

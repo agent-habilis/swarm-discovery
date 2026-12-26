@@ -76,7 +76,11 @@ impl FamilyHealth {
         }
     }
 
-    fn heard(&mut self) {
+    /// Clears unheard probes and backoff and restarts the quiet wait.
+    ///
+    /// Called when a packet is heard on the family or when a probe send fails, so an outage
+    /// returns to the base probe interval instead of staying pinned to the backed-off cap.
+    fn reset(&mut self) {
         self.unheard_probes = 0;
         self.failed_refreshes = 0;
         self.last_activity = Instant::now();
@@ -93,13 +97,6 @@ impl FamilyHealth {
     fn refreshed(&mut self) {
         self.unheard_probes = 0;
         self.failed_refreshes = self.failed_refreshes.saturating_add(1);
-        self.last_activity = Instant::now();
-    }
-
-    /// A send failure puts no packet on the wire, so it clears the unheard-probe count and
-    /// restarts the quiet wait without growing backoff.
-    fn send_failed(&mut self) {
-        self.unheard_probes = 0;
         self.last_activity = Instant::now();
     }
 
@@ -144,7 +141,7 @@ impl FamilyProber {
 
     fn heard(&mut self, me: ActoRef<MdnsMsg>) {
         let was_backed_off = self.health.failed_refreshes > 0;
-        self.health.heard();
+        self.health.reset();
         if was_backed_off {
             let delay = self.quiet_wait_with_jitter(Duration::ZERO);
             self.schedule(me, delay);
@@ -181,7 +178,7 @@ impl FamilyProber {
             if sockets.send_probe(probe, self.family).await {
                 self.health.refreshed();
             } else {
-                self.health.send_failed();
+                self.health.reset();
             }
             let delay = self.quiet_wait_with_jitter(Duration::ZERO);
             self.schedule(me, delay);
@@ -199,7 +196,7 @@ impl FamilyProber {
         }
 
         if !sockets.send_probe(probe, self.family).await {
-            self.health.send_failed();
+            self.health.reset();
             let delay = self.quiet_wait_with_jitter(Duration::ZERO);
             self.schedule(me, delay);
             return;
@@ -744,14 +741,11 @@ mod tests {
         }
         assert_eq!(health.probe_interval(base), MAX_PROBE_INTERVAL);
 
-        // Hearing any packet on the family resets backoff immediately.
-        health.heard();
-        assert_eq!(health.probe_interval(base), base);
-
-        // A send failure clears unheard_probes without raising backoff.
+        // Resetting clears unheard probes and backoff immediately.
         health.probe_sent();
-        health.send_failed();
+        health.reset();
         assert_eq!(health.unheard_probes, 0);
+        assert_eq!(health.failed_refreshes, 0);
         assert_eq!(health.probe_interval(base), base);
 
         // A base interval larger than MAX_PROBE_INTERVAL is never shrunk.
@@ -891,5 +885,80 @@ mod tests {
             .expect("heard() while backed off must cancel the 30 s timer and restore base cadence")
             .expect("sink alive");
         assert_eq!(tick, IP::Ipv4);
+    }
+
+    #[tokio::test]
+    async fn send_failure_after_backoff_restores_base_cadence() {
+        let (_rt, me, mut rx) = spawn_probe_sink();
+        // An IPv4 socket rejects IPv6 multicast destinations on every OS.
+        let failing_v6 = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind v4");
+        let sockets = Sockets::from_parts_for_test(None, Some((failing_v6, 0)), Vec::new());
+        let service_name = Name::from_str("_backofffail._udp.local.").expect("service");
+        let probe = make_probe(&service_name);
+        let tau = Duration::from_millis(50);
+        let mut prober = FamilyProber::new(IP::Ipv6, tau, me.clone());
+
+        // Path 1: a send failure on a normal probe tick after backoff reached 30 s.
+        for _ in 0..8 {
+            prober.health.refreshed();
+        }
+        assert_eq!(
+            prober.health.probe_interval(prober.base_interval()),
+            MAX_PROBE_INTERVAL
+        );
+        prober.health.probe_sent();
+        while rx.try_recv().is_ok() {}
+        let t0 = Instant::now();
+        prober.on_tick(&probe, &sockets, me.clone()).await;
+        assert_eq!(prober.health.failed_refreshes, 0);
+        assert_eq!(prober.health.unheard_probes, 0);
+        assert_eq!(
+            prober.health.probe_interval(prober.base_interval()),
+            tau * PROBE_INTERVAL_ROUNDS
+        );
+        let tick = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("normal probe failure must restore base cadence instead of 30 s backoff")
+            .expect("sink alive");
+        assert_eq!(tick, IP::Ipv6);
+        let waited = t0.elapsed();
+        assert!(
+            waited <= tau * (PROBE_INTERVAL_ROUNDS + 1) + Duration::from_millis(250),
+            "next tick arrived too late after {waited:?}"
+        );
+
+        // Path 2: a send failure on a deaf refresh tick after backoff reached 30 s.
+        for _ in 0..8 {
+            prober.health.refreshed();
+        }
+        assert_eq!(
+            prober.health.probe_interval(prober.base_interval()),
+            MAX_PROBE_INTERVAL
+        );
+        for _ in 0..DEAF_PROBES {
+            prober.health.probe_sent();
+        }
+        assert!(prober.health.is_deaf());
+        while rx.try_recv().is_ok() {}
+        let t1 = Instant::now();
+        prober.on_tick(&probe, &sockets, me).await;
+        assert_eq!(prober.health.failed_refreshes, 0);
+        assert_eq!(prober.health.unheard_probes, 0);
+        assert_eq!(
+            prober.health.probe_interval(prober.base_interval()),
+            tau * PROBE_INTERVAL_ROUNDS
+        );
+        let tick = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("refresh probe failure must restore base cadence instead of 30 s backoff")
+            .expect("sink alive");
+        assert_eq!(tick, IP::Ipv6);
+        let waited = t1.elapsed();
+        assert!(
+            waited <= tau * (PROBE_INTERVAL_ROUNDS + 1) + Duration::from_millis(250),
+            "next tick arrived too late after {waited:?}"
+        );
     }
 }
