@@ -723,6 +723,47 @@ mod tests {
     }
 
     #[test]
+    fn silence_limit_boundary_around_200ms() {
+        // Above 200 ms, silence_limit stays positive and leaves one full round before grace expires
+        // across all practical cutoffs and swarm sizes.
+        let above = Duration::from_millis(201);
+        for cutoff in 1..=100u32 {
+            for swarm_size in 1..=2000usize {
+                let limit = silence_limit(above, cutoff, swarm_size);
+                let round = longest_round(above, cutoff, swarm_size);
+                let grace = updater::per_peer_grace_period(above, cutoff, swarm_size);
+                assert!(
+                    !limit.is_zero(),
+                    "tau=201 ms collapsed at cutoff={cutoff}, swarm_size={swarm_size}"
+                );
+                assert!(
+                    limit + round <= grace,
+                    "tau=201 ms exceeded grace at cutoff={cutoff}, swarm_size={swarm_size}"
+                );
+            }
+        }
+
+        // At 200 ms with r = 1 and cutoff >= 10, longest_round equals the grace period (600 ms).
+        let at_200 = Duration::from_millis(200);
+        assert_eq!(longest_round(at_200, 10, 10), Duration::from_millis(600));
+        assert_eq!(
+            updater::per_peer_grace_period(at_200, 10, 10),
+            Duration::from_millis(600)
+        );
+        assert_eq!(silence_limit(at_200, 10, 10), Duration::ZERO);
+
+        // Below 200 ms (e.g. tau = 100 ms, cutoff = 40, swarm_size = 400), longest_round (3.1 s)
+        // exceeds the peer grace period (3.0 s) and silence_limit saturates to zero.
+        let sub_200 = Duration::from_millis(100);
+        assert_eq!(longest_round(sub_200, 40, 400), Duration::from_millis(3100));
+        assert_eq!(
+            updater::per_peer_grace_period(sub_200, 40, 400),
+            Duration::from_millis(3000)
+        );
+        assert_eq!(silence_limit(sub_200, 40, 400), Duration::ZERO);
+    }
+
+    #[test]
     fn probe_backoff_doubles_after_failed_refreshes_and_resets_on_heard() {
         let base = Duration::from_millis(3500);
         let mut health = FamilyHealth::new();
