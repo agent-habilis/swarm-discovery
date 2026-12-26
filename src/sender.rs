@@ -45,7 +45,8 @@ const PROBE_INTERVAL_ROUNDS: u32 = 5;
 /// succeed: a backed-off cycle waits at least 30 s, or 5 rounds (`PROBE_INTERVAL_ROUNDS * tau`)
 /// if that is longer (for example 50 s plus jitter at the 10 s default cadence). Keeps
 /// steady-state probe traffic low (8..12 probes/min measured at 0.7 s interactive cadence) while
-/// bounding recovery delay to ~32 s if a silent blackhole outage clears.
+/// bounding recovery delay to about 32 s at the 0.7 s interactive cadence, and 1 backed-off wait
+/// in general, if a silent blackhole outage clears.
 const MAX_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Several changes of a record that come together are announced once.
