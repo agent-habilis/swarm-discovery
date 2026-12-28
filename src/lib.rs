@@ -355,7 +355,8 @@ impl Discoverer {
 
     /// Set which IP classes to use.
     ///
-    /// The default is to use both IPv4 and IPv6, where IPv4 is preferred for sending queries.
+    /// The default is to use both IPv4 and IPv6, where IPv4 is preferred for sending queries. A
+    /// query that IPv4 cannot send goes out on IPv6.
     /// Responses will be sent using that class which the query used.
     pub fn with_ip_class(mut self, class: IpClass) -> Self {
         self.class = class;

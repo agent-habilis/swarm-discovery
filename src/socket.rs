@@ -107,6 +107,15 @@ pub enum SocketError {
 }
 
 pub fn socket_v4(interface_addr: Option<Ipv4Addr>) -> Result<UdpSocket, SocketError> {
+    let group_on = interface_addr.unwrap_or(Ipv4Addr::UNSPECIFIED);
+    socket_v4_in_group(interface_addr, group_on)
+}
+
+/// Opens [`socket_v4`] and joins the multicast group on the interface `group_on`.
+fn socket_v4_in_group(
+    interface_addr: Option<Ipv4Addr>,
+    group_on: Ipv4Addr,
+) -> Result<UdpSocket, SocketError> {
     // Make sure we bind to a specific interface if specified
     let bind_addr = match interface_addr {
         Some(addr) => SocketAddrV4::new(addr, MDNS_PORT).into(),
@@ -158,12 +167,15 @@ pub fn socket_v4(interface_addr: Option<Ipv4Addr>) -> Result<UdpSocket, SocketEr
     // on further interfaces is instead set up by
     // `Sockets::join_group_on_main_v4`, which joins the group per interface on
     // this main wildcard socket.
-    socket
-        .join_multicast_v4(&MDNS_IPV4, &interface_addr.unwrap_or(Ipv4Addr::UNSPECIFIED))
-        .map_err(|source| SocketError::JoinMulticast {
-            domain: IP::Ipv4,
-            source,
-        })?;
+    match socket.join_multicast_v4(&MDNS_IPV4, &group_on) {
+        Err(source) if interface_addr.is_some() => {
+            return Err(SocketError::JoinMulticast {
+                domain: IP::Ipv4,
+                source,
+            });
+        }
+        joined => note_first_join(IP::Ipv4, joined),
+    }
 
     // Pin multicast egress to the requested interface. Binding to the
     // interface address alone does not reliably select the outgoing
@@ -199,7 +211,22 @@ pub fn socket_v4(interface_addr: Option<Ipv4Addr>) -> Result<UdpSocket, SocketEr
     })
 }
 
+/// Notes the first join of a main socket. An error is no fault here, as in
+/// [`Sockets::join_again`]: with no network there is nothing to join, and a family that hears
+/// nothing joins again.
+fn note_first_join(family: IP, joined: std::io::Result<()>) {
+    if let Err(e) = joined {
+        tracing::debug!("could not join the multicast group on {family}: {e}");
+    }
+}
+
 pub fn socket_v6() -> Result<UdpSocket, SocketError> {
+    // Interface index 0 is the default interface.
+    socket_v6_in_group(0)
+}
+
+/// Opens [`socket_v6`] and joins the multicast group on the interface with the index `group_on`.
+fn socket_v6_in_group(group_on: u32) -> Result<UdpSocket, SocketError> {
     let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).map_err(|source| {
         SocketError::NewSocket {
             domain: IP::Ipv6,
@@ -231,13 +258,7 @@ pub fn socket_v6() -> Result<UdpSocket, SocketError> {
             source,
         })?;
 
-    // Join multicast on the default interface (interface index 0)
-    socket
-        .join_multicast_v6(&MDNS_IPV6, 0)
-        .map_err(|source| SocketError::JoinMulticast {
-            domain: IP::Ipv6,
-            source,
-        })?;
+    note_first_join(IP::Ipv6, socket.join_multicast_v6(&MDNS_IPV6, group_on));
 
     socket
         .set_nonblocking(true)
@@ -553,9 +574,9 @@ impl Sockets {
                     let v4 = self.send_msg_multi_interface_v4(&bytes, msg).await;
                     let v6 = self.send_v6(&bytes, msg, v4).await;
                     Sent { v4, v6 }
-                } else if self.v4.is_some() {
+                } else if self.send_v4(&bytes, msg).await {
                     Sent {
-                        v4: self.send_v4(&bytes, msg).await,
+                        v4: true,
                         v6: false,
                     }
                 } else {
@@ -876,6 +897,73 @@ mod tests {
             probe_warns_only.load(Ordering::Relaxed),
             1,
             "IPv6 probe failure must still warn when IPv4 is not open"
+        );
+    }
+
+    /// A start with no network has no interface to join the group on. The sockets open, and the
+    /// refresh of a silent family joins the group when an interface is there.
+    #[tokio::test]
+    async fn a_first_join_that_fails_is_made_later() {
+        // No interface of this machine has this address (RFC 5737) or this index.
+        let v4 = socket_v4_in_group(None, Ipv4Addr::new(192, 0, 2, 1));
+        let v4 = v4.expect("the IPv4 socket opens with no group");
+        socket_v6_in_group(u32::MAX).expect("the IPv6 socket opens with no group");
+        let is_member = |sockets: &Sockets| {
+            let v4 = sockets.v4().expect("the IPv4 socket");
+            // A leave succeeds for a member only.
+            v4.leave_multicast_v4(MDNS_IPV4, Ipv4Addr::UNSPECIFIED)
+                .is_ok()
+        };
+        let sockets = Sockets::from_parts_for_test(Some(v4), None, Vec::new());
+
+        let at_the_start = is_member(&sockets);
+        sockets.join_again(IP::Ipv4);
+
+        assert_eq!(
+            (at_the_start, is_member(&sockets)),
+            (false, true),
+            "in the group at the start, and after the refresh"
+        );
+    }
+
+    /// An interface socket works for 1 interface, so it is of no use when that interface is not
+    /// there.
+    #[tokio::test]
+    async fn an_interface_socket_needs_its_group() {
+        let refused = socket_v4_in_group(Some(Ipv4Addr::LOCALHOST), Ipv4Addr::new(192, 0, 2, 1));
+        assert!(
+            matches!(refused, Err(SocketError::JoinMulticast { .. })),
+            "the join of an interface socket failed: {refused:?}"
+        );
+    }
+
+    /// A query goes out on 1 family. When IPv4 cannot send it, IPv6 does.
+    #[tokio::test]
+    async fn a_query_that_ipv4_cannot_send_goes_out_on_ipv6() {
+        let Some(v6) = socket_v6_for_test() else {
+            eprintln!("skipping test: no IPv6 multicast interface available");
+            return;
+        };
+        let msg = Message::new(0, MessageType::Query, OpCode::Query);
+        // A socket for IPv6 only rejects an IPv4 destination on every OS.
+        let failing_v4 = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).expect("v6");
+        failing_v4.set_only_v6(true).expect("IPv6 only");
+        failing_v4.set_nonblocking(true).expect("nonblocking");
+        let failing_v4 = UdpSocket::from_std(std::net::UdpSocket::from(failing_v4));
+        let sockets = Sockets::from_parts_for_test(
+            Some(failing_v4.expect("an IPv6 socket")),
+            Some(v6),
+            Vec::new(),
+        );
+
+        let sent = sockets.send_msg(&msg, Mode::Any).await;
+
+        assert_eq!(
+            sent,
+            Sent {
+                v4: false,
+                v6: true
+            }
         );
     }
 
