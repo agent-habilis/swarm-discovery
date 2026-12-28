@@ -907,7 +907,14 @@ mod tests {
         // No interface of this machine has this address (RFC 5737) or this index.
         let v4 = socket_v4_in_group(None, Ipv4Addr::new(192, 0, 2, 1));
         let v4 = v4.expect("the IPv4 socket opens with no group");
-        socket_v6_in_group(u32::MAX).expect("the IPv6 socket opens with no group");
+        match socket_v6_in_group(u32::MAX) {
+            Ok(_) => {}
+            // The host has no IPv6 at all, so there is no socket to open.
+            Err(SocketError::NewSocket { .. }) => {
+                eprintln!("skipping the IPv6 part: this host opens no IPv6 socket")
+            }
+            Err(error) => panic!("the IPv6 socket opens with no group: {error}"),
+        }
         let is_member = |sockets: &Sockets| {
             let v4 = sockets.v4().expect("the IPv4 socket");
             // A leave succeeds for a member only.
