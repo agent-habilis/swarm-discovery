@@ -238,7 +238,7 @@ fn socket_v4_in_group(
 fn note_first_join(family: IP, joined: std::io::Result<()>) {
     if let Err(e) = joined {
         match family {
-            IP::Ipv4 => tracing::warn!(
+            IP::Ipv4 => tracing::debug!(
                 "could not join multicast group on the default interface, continuing: {e}"
             ),
             IP::Ipv6 => tracing::debug!("could not join the multicast group on {family}: {e}"),
@@ -955,14 +955,21 @@ mod tests {
         );
     }
 
-    /// A start with no network has no interface to join the group on. The sockets open, and the
-    /// refresh of a silent family joins the group when an interface is there.
+    /// A start with no network has no interface to join the group on. The sockets open with no
+    /// WARN, and the refresh of a silent family joins the group when an interface is there.
     #[tokio::test]
     async fn a_first_join_that_fails_is_made_later() {
+        let warns = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::Registry::default().with(WarnCounter(warns.clone()));
         // No interface of this machine has this address (RFC 5737) or this index.
-        let v4 = socket_v4_in_group(None, Ipv4Addr::new(192, 0, 2, 1));
+        let (v4, v6) = tracing::subscriber::with_default(subscriber, || {
+            (
+                socket_v4_in_group(None, Ipv4Addr::new(192, 0, 2, 1)),
+                socket_v6_in_group(u32::MAX),
+            )
+        });
         let v4 = v4.expect("the IPv4 socket opens with no group");
-        match socket_v6_in_group(u32::MAX) {
+        match v6 {
             Ok(_) => {}
             // The host has no IPv6 at all, so there is no socket to open.
             Err(SocketError::NewSocket { .. }) => {
@@ -986,6 +993,7 @@ mod tests {
             (false, true),
             "in the group at the start, and after the refresh"
         );
+        assert_eq!(warns.load(Ordering::Relaxed), 0, "WARNs at the start");
     }
 
     /// An interface socket works for 1 interface, so it is of no use when that interface is not
