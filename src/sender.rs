@@ -1344,6 +1344,14 @@ mod tests {
 
     /// What our receiver reads from `packet`.
     async fn read_by_receiver(packet: &[u8]) -> BTreeMap<String, Peer> {
+        match received(packet).await {
+            MdnsMsg::Response(_, peers) => peers,
+            _ => panic!("not a response"),
+        }
+    }
+
+    /// The message that our receiver gives to the sender for `packet` on IPv4.
+    async fn received(packet: &[u8]) -> MdnsMsg {
         use acto::ActoRuntime;
         let runtime = acto::AcTokio::from_handle("receive-test", tokio::runtime::Handle::current());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1351,9 +1359,7 @@ mod tests {
             "sink",
             move |mut ctx: ActoCell<MdnsMsg, AcTokioRuntime>| async move {
                 while let ActoInput::Message(msg) = ctx.recv().await {
-                    if let MdnsMsg::Response(_, peers) = msg {
-                        let _ = tx.send(peers);
-                    }
+                    let _ = tx.send(msg);
                 }
             },
         );
@@ -1373,7 +1379,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("in time")
-            .expect("a response")
+            .expect("a message")
     }
 
     fn attributes(peer: &Peer) -> Vec<(&str, Option<&str>)> {
@@ -1423,5 +1429,19 @@ mod tests {
             "000000000001000000000000045f737663045f756470056c6f63616c00000c0001"
         );
         assert_eq!(hex(&response), "000084000000000300000001045f737663045f756470056c6f63616c00000c00010000007800070470656572c00cc0270021000100000078001400000000000106706565722d31056c6f63616c00c02700100001000000780004036b3d76c04000010001000000780004c0000201");
+    }
+
+    /// RFC 6762 section 5.4: the top bit of the class of a question asks for a unicast
+    /// answer. It is a query like any other, and this node answers it by multicast.
+    #[tokio::test]
+    async fn a_query_with_the_unicast_response_bit_is_a_query() {
+        let mut packet = make_query(&service()).to_vec().expect("encodes");
+        assert!(matches!(received(&packet).await, MdnsMsg::QueryV4));
+
+        // The class ends the only question.
+        let class = packet.len() - 2;
+        assert_eq!(packet[class..], [0, 1]);
+        packet[class] = 0x80;
+        assert!(matches!(received(&packet).await, MdnsMsg::QueryV4));
     }
 }
