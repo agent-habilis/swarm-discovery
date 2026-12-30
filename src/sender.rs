@@ -1341,4 +1341,87 @@ mod tests {
         assert_eq!(types(added), all);
         assert_eq!(types(apply(guardian::Input::RemovePort(1))), None);
     }
+
+    /// What our receiver reads from `packet`.
+    async fn read_by_receiver(packet: &[u8]) -> BTreeMap<String, Peer> {
+        use acto::ActoRuntime;
+        let runtime = acto::AcTokio::from_handle("receive-test", tokio::runtime::Handle::current());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink = runtime.spawn_actor(
+            "sink",
+            move |mut ctx: ActoCell<MdnsMsg, AcTokioRuntime>| async move {
+                while let ActoInput::Message(msg) = ctx.recv().await {
+                    if let MdnsMsg::Response(_, peers) = msg {
+                        let _ = tx.send(peers);
+                    }
+                }
+            },
+        );
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = socket.local_addr().expect("address");
+        let socket = std::sync::Arc::new(socket);
+        let (service, target) = (service(), sink.me.clone());
+        runtime.spawn_actor("receiver", move |ctx| {
+            crate::receiver::receiver(ctx, service, socket, IP::Ipv4, target)
+        });
+        let from = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        from.send_to(packet, address).await.expect("send");
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("in time")
+            .expect("a response")
+    }
+
+    fn attributes(peer: &Peer) -> Vec<(&str, Option<&str>)> {
+        peer.txt_attributes().collect()
+    }
+
+    /// Other implementations set the top bit of the class, the cache-flush bit of RFC 6762
+    /// section 10.2. This node does not send it.
+    #[tokio::test]
+    async fn a_txt_record_with_the_cache_flush_bit_is_read() {
+        let discoverer = Discoverer::new("svc".to_owned(), "peer".to_owned())
+            .with_addrs(1, [test_ip()])
+            .with_txt_attributes([("k".to_owned(), Some("v".to_owned()))])
+            .expect("attributes");
+        let response = make_response(&discoverer, &service()).expect("a response");
+        let mut packet = response.to_vec().expect("encodes");
+
+        // Type TXT, class IN, the TTL.
+        let mut head = vec![0, 16, 0, 1];
+        head.extend(ANNOUNCE_TTL_SECS.to_be_bytes());
+        let found: Vec<usize> = (0..=packet.len() - head.len())
+            .filter(|at| packet[*at..].starts_with(&head))
+            .collect();
+        assert_eq!(found.len(), 1, "1 TXT record");
+        packet[found[0] + 2] = 0x80;
+
+        let peers = read_by_receiver(&packet).await;
+        assert_eq!(attributes(&peers["peer"]), [("k", Some("v"))]);
+    }
+
+    fn hex(msg: &Message) -> String {
+        let bytes = msg.to_vec().expect("encodes");
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// Older nodes skip each question and record whose class is not IN, so the bytes that
+    /// this node sends hold no other class.
+    #[test]
+    fn the_sent_bytes_hold_the_class_in_only() {
+        let discoverer = Discoverer::new("svc".to_owned(), "peer".to_owned())
+            .with_addrs(1, [test_ip()])
+            .with_txt_attributes([("k".to_owned(), Some("v".to_owned()))])
+            .expect("attributes");
+        let response = make_response(&discoverer, &service()).expect("a response");
+        assert_eq!(
+            hex(&make_query(&service())),
+            "000000000001000000000000045f737663045f756470056c6f63616c00000c0001"
+        );
+        assert_eq!(hex(&response), "000084000000000300000001045f737663045f756470056c6f63616c00000c00010000007800070470656572c00cc0270021000100000078001400000000000106706565722d31056c6f63616c00c02700100001000000780004036b3d76c04000010001000000780004c0000201");
+    }
 }
