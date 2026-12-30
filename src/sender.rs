@@ -527,7 +527,9 @@ pub(crate) fn make_probe(service_name: &Name) -> Message {
 }
 
 fn make_response(discoverer: &Discoverer, service_name: &Name) -> Option<Message> {
-    if let Some(peer) = discoverer.peers.get(&discoverer.peer_id) {
+    // With no address there is no SRV record, so a PTR record would point at nothing.
+    let own = discoverer.peers.get(&discoverer.peer_id);
+    if let Some(peer) = own.filter(|peer| !peer.addrs.is_empty()) {
         let mut msg = Message::new(0, MessageType::Response, OpCode::Query);
         msg.metadata.authoritative = true;
 
@@ -1317,5 +1319,26 @@ mod tests {
         peer.txt.insert(String::new(), Some("v".to_owned()));
         let response = make_response(&discoverer, &service()).expect("a response");
         assert_eq!(txt_records(&over_the_wire(&response)), one_empty_string);
+    }
+
+    #[test]
+    fn a_peer_without_addresses_sends_no_answer_until_it_has_one() {
+        let mut discoverer = Discoverer::new("svc".to_owned(), "peer".to_owned());
+        let service = service();
+        let mut apply = |input| update_response(&mut discoverer, &service, input);
+        let types = |msg: Option<Message>| -> Option<Vec<RecordType>> {
+            let msg = over_the_wire(&msg?);
+            Some(msg.answers.iter().map(Record::record_type).collect())
+        };
+        let all = Some(vec![RecordType::PTR, RecordType::SRV, RecordType::TXT]);
+
+        let attribute = guardian::Input::SetTxt("k".to_owned(), None);
+        assert_eq!(types(apply(attribute)), None);
+        let added = apply(guardian::Input::AddAddr(1, vec![test_ip()]));
+        assert_eq!(types(added), all);
+        assert_eq!(types(apply(guardian::Input::RemoveAddr(test_ip()))), None);
+        let added = apply(guardian::Input::AddAddr(1, vec![test_ip()]));
+        assert_eq!(types(added), all);
+        assert_eq!(types(apply(guardian::Input::RemovePort(1))), None);
     }
 }
