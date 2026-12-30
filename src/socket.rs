@@ -3,10 +3,11 @@ use hickory_proto::op::Message;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     collections::HashMap,
+    io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     },
 };
 use thiserror::Error;
@@ -138,7 +139,22 @@ fn socket_v4_in_group(
     // leave it unimplemented (setsockopt returns ENOPROTOOPT). It is not needed
     // for a single process binding the mDNS port, and a genuine "port in use"
     // still surfaces at bind(), so tolerate a failure here instead of aborting.
-    #[cfg(unix)]
+    //
+    // illumos/Solaris/Cygwin are excluded entirely (not just handled via the
+    // fallback above) because `socket2` does not compile `set_reuse_port` for
+    // them at all -- there's no `SO_REUSEPORT` in `libc` for those targets,
+    // because the OS itself has no such socket option (confirmed: illumos has
+    // never integrated SO_REUSEPORT support, see e.g. the OmniOS/SmartOS
+    // bug trackers). Same reasoning `socket2`'s own `set_reuse_port` cfg gate
+    // uses.
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "illumos",
+            target_os = "solaris",
+            target_os = "cygwin"
+        ))
+    ))]
     if let Err(e) = socket.set_reuse_port(true) {
         tracing::debug!("set_reuse_port (IPv4) failed, continuing: {e}");
     }
@@ -167,6 +183,11 @@ fn socket_v4_in_group(
     // on further interfaces is instead set up by
     // `Sockets::join_group_on_main_v4`, which joins the group per interface on
     // this main wildcard socket.
+    //
+    // A host without a default or multicast route (e.g. an offline access
+    // point) has no interface to resolve INADDR_ANY to, and the kernel fails
+    // this join with ENODEV. The per-interface joins still cover reception
+    // there, so only an interface-specific join is fatal.
     match socket.join_multicast_v4(&MDNS_IPV4, &group_on) {
         Err(source) if interface_addr.is_some() => {
             return Err(SocketError::JoinMulticast {
@@ -216,7 +237,12 @@ fn socket_v4_in_group(
 /// nothing joins again.
 fn note_first_join(family: IP, joined: std::io::Result<()>) {
     if let Err(e) = joined {
-        tracing::debug!("could not join the multicast group on {family}: {e}");
+        match family {
+            IP::Ipv4 => tracing::debug!(
+                "could not join multicast group on the default interface, continuing: {e}"
+            ),
+            IP::Ipv6 => tracing::debug!("could not join the multicast group on {family}: {e}"),
+        }
     }
 }
 
@@ -240,8 +266,17 @@ fn socket_v6_in_group(group_on: u32) -> Result<UdpSocket, SocketError> {
             source,
         })?;
     // See the IPv4 path: set_reuse_port is best-effort (unimplemented on some
-    // platforms, e.g. esp-idf/lwIP), so tolerate a failure here.
-    #[cfg(unix)]
+    // platforms, e.g. esp-idf/lwIP), so tolerate a failure here. illumos/
+    // Solaris/Cygwin are excluded entirely rather than handled via that
+    // fallback -- see the IPv4 path's comment for why.
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "illumos",
+            target_os = "solaris",
+            target_os = "cygwin"
+        ))
+    ))]
     if let Err(e) = socket.set_reuse_port(true) {
         tracing::debug!("set_reuse_port (IPv6) failed, continuing: {e}");
     }
@@ -274,18 +309,26 @@ fn socket_v6_in_group(group_on: u32) -> Result<UdpSocket, SocketError> {
     })
 }
 
-#[derive(Clone, Debug)]
-struct InterfaceSocketV4 {
-    socket: Arc<UdpSocket>,
-    send_failing: Arc<AtomicBool>,
-}
+/// Which interface-specific sends are currently failing, and with what.
+///
+/// An interface that can never send multicast (e.g. a WireGuard tunnel, which
+/// has no MULTICAST flag and answers with ENOKEY) would otherwise log the same
+/// error on every round. A failure is reported once, and again only when the
+/// error changes.
+#[derive(Debug, Default)]
+struct SendFailures(Mutex<HashMap<Ipv4Addr, (io::ErrorKind, Option<i32>)>>);
 
-impl InterfaceSocketV4 {
-    fn new(socket: UdpSocket) -> Self {
-        Self {
-            socket: Arc::new(socket),
-            send_failing: Arc::new(AtomicBool::new(false)),
-        }
+impl SendFailures {
+    /// Records a failed send; returns true if it differs from the last one
+    /// recorded for this interface and should be logged.
+    fn failed(&self, addr: Ipv4Addr, error: &io::Error) -> bool {
+        let key = (error.kind(), error.raw_os_error());
+        self.0.lock().unwrap().insert(addr, key) != Some(key)
+    }
+
+    /// Records a successful send; returns true if the interface was failing.
+    fn succeeded(&self, addr: Ipv4Addr) -> bool {
+        self.0.lock().unwrap().remove(&addr).is_some()
     }
 }
 
@@ -294,7 +337,8 @@ pub struct Sockets {
     v4: Option<Arc<UdpSocket>>,
     v6: Option<Arc<UdpSocket>>,
     v6_iface: u32,
-    interface_sockets_v4: Arc<RwLock<HashMap<Ipv4Addr, InterfaceSocketV4>>>,
+    interface_sockets_v4: Arc<RwLock<HashMap<Ipv4Addr, Arc<UdpSocket>>>>,
+    send_failures_v4: Arc<SendFailures>,
     v4_send_failing: Arc<AtomicBool>,
     v6_send_failing: Arc<AtomicBool>,
     #[cfg(test)]
@@ -311,7 +355,7 @@ impl Sockets {
             match socket_v4(Some(*addr)) {
                 Ok(socket) => {
                     tracing::debug!("Created interface-specific socket for {}", addr);
-                    interface_sockets_v4.insert(*addr, InterfaceSocketV4::new(socket));
+                    interface_sockets_v4.insert(*addr, Arc::new(socket));
                 }
                 Err(e) => {
                     tracing::warn!("Failed to create interface socket for {}: {}", addr, e);
@@ -319,6 +363,7 @@ impl Sockets {
             }
         }
         let interface_sockets_v4 = Arc::new(RwLock::new(interface_sockets_v4));
+        let send_failures_v4 = Arc::new(SendFailures::default());
 
         let sockets = match class {
             IpClass::Auto => {
@@ -327,6 +372,7 @@ impl Sockets {
                     v6: socket_v6().ok().map(Arc::new),
                     v6_iface: 0,
                     interface_sockets_v4: interface_sockets_v4.clone(),
+                    send_failures_v4: send_failures_v4.clone(),
                     v4_send_failing: Arc::new(AtomicBool::new(false)),
                     v6_send_failing: Arc::new(AtomicBool::new(false)),
                     #[cfg(test)]
@@ -350,6 +396,7 @@ impl Sockets {
                     .transpose()?,
                 v6_iface: 0,
                 interface_sockets_v4: interface_sockets_v4.clone(),
+                send_failures_v4: send_failures_v4.clone(),
                 v4_send_failing: Arc::new(AtomicBool::new(false)),
                 v6_send_failing: Arc::new(AtomicBool::new(false)),
                 #[cfg(test)]
@@ -373,7 +420,7 @@ impl Sockets {
         let mut interface_sockets_v4 = HashMap::new();
         for addr in &multicast_interfaces {
             if let Ok(socket) = socket_v4(Some(*addr)) {
-                interface_sockets_v4.insert(*addr, InterfaceSocketV4::new(socket));
+                interface_sockets_v4.insert(*addr, Arc::new(socket));
             }
         }
         let (v6, v6_iface) = match v6 {
@@ -385,6 +432,7 @@ impl Sockets {
             v6,
             v6_iface,
             interface_sockets_v4: Arc::new(RwLock::new(interface_sockets_v4)),
+            send_failures_v4: Arc::new(SendFailures::default()),
             v4_send_failing: Arc::new(AtomicBool::new(false)),
             v6_send_failing: Arc::new(AtomicBool::new(false)),
             refreshes_v4: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -508,7 +556,7 @@ impl Sockets {
             match interfaces.entry(addr) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     tracing::info!("Added interface {} for multicast", addr);
-                    entry.insert(InterfaceSocketV4::new(socket));
+                    entry.insert(Arc::new(socket));
                     self.join_group_on_main_v4(addr);
                 }
                 std::collections::hash_map::Entry::Occupied(_) => {
@@ -530,6 +578,7 @@ impl Sockets {
             drop(interfaces);
             // drop socket outside the lock
             drop(socket);
+            self.send_failures_v4.succeeded(addr);
             tracing::info!("Removed interface {} from multicast", addr);
 
             true
@@ -541,7 +590,7 @@ impl Sockets {
     /// Get the socket for a specific IPv4 interface
     pub fn get_interface_socket_v4(&self, addr: Ipv4Addr) -> Option<Arc<UdpSocket>> {
         let interfaces = self.interface_sockets_v4.read().unwrap();
-        interfaces.get(&addr).map(|iface| Arc::clone(&iface.socket))
+        interfaces.get(&addr).map(Arc::clone)
     }
 
     /// Get all interface addresses that have sockets
@@ -673,15 +722,21 @@ impl Sockets {
 
         // Send on all IPv4 interface-specific sockets
         let interfaces = self.interface_sockets_v4.read().unwrap().clone();
-        for (addr, iface) in interfaces.iter() {
-            if let Err(e) = iface.socket.send_to(bytes, (MDNS_IPV4, MDNS_PORT)).await {
-                if !iface.send_failing.swap(true, Ordering::Relaxed) {
-                    tracing::error!("error sending mDNS on interface {}: {}", addr, e);
+        for (addr, socket) in interfaces.iter() {
+            if let Err(e) = socket.send_to(bytes, (MDNS_IPV4, MDNS_PORT)).await {
+                if self.send_failures_v4.failed(*addr, &e) {
+                    tracing::error!(
+                        "error sending mDNS on interface {}: {} (not repeated while it persists)",
+                        addr,
+                        e
+                    );
                 } else {
                     tracing::debug!("error sending mDNS on interface {}: {}", addr, e);
                 }
             } else {
-                iface.send_failing.store(false, Ordering::Relaxed);
+                if self.send_failures_v4.succeeded(*addr) {
+                    tracing::info!("sending mDNS on interface {} works again", addr);
+                }
                 tracing::debug!(
                     addr = %addr,
                     q = msg.queries.len(),
@@ -900,14 +955,21 @@ mod tests {
         );
     }
 
-    /// A start with no network has no interface to join the group on. The sockets open, and the
-    /// refresh of a silent family joins the group when an interface is there.
+    /// A start with no network has no interface to join the group on. The sockets open with no
+    /// WARN, and the refresh of a silent family joins the group when an interface is there.
     #[tokio::test]
     async fn a_first_join_that_fails_is_made_later() {
+        let warns = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::Registry::default().with(WarnCounter(warns.clone()));
         // No interface of this machine has this address (RFC 5737) or this index.
-        let v4 = socket_v4_in_group(None, Ipv4Addr::new(192, 0, 2, 1));
+        let (v4, v6) = tracing::subscriber::with_default(subscriber, || {
+            (
+                socket_v4_in_group(None, Ipv4Addr::new(192, 0, 2, 1)),
+                socket_v6_in_group(u32::MAX),
+            )
+        });
         let v4 = v4.expect("the IPv4 socket opens with no group");
-        match socket_v6_in_group(u32::MAX) {
+        match v6 {
             Ok(_) => {}
             // The host has no IPv6 at all, so there is no socket to open.
             Err(SocketError::NewSocket { .. }) => {
@@ -931,6 +993,7 @@ mod tests {
             (false, true),
             "in the group at the start, and after the refresh"
         );
+        assert_eq!(warns.load(Ordering::Relaxed), 0, "WARNs at the start");
     }
 
     /// An interface socket works for 1 interface, so it is of no use when that interface is not
@@ -1118,5 +1181,30 @@ mod tests {
             leaked, 0,
             "removed interface 127.0.0.1 was rejoined by refresh in {leaked} of {iterations} rounds"
         );
+    }
+
+    #[test]
+    fn repeated_send_failures_are_reported_once() {
+        let failures = SendFailures::default();
+        let tunnel = Ipv4Addr::new(10, 99, 99, 132);
+        let enokey = || io::Error::from_raw_os_error(126);
+
+        assert!(failures.failed(tunnel, &enokey()));
+        assert!(!failures.failed(tunnel, &enokey()));
+        // a different error on the same interface is reported again
+        assert!(failures.failed(tunnel, &io::Error::from_raw_os_error(101)));
+
+        assert!(failures.succeeded(tunnel));
+        assert!(!failures.succeeded(tunnel));
+        // and a failure after recovering counts as new
+        assert!(failures.failed(tunnel, &enokey()));
+    }
+
+    #[test]
+    fn interfaces_are_tracked_separately() {
+        let failures = SendFailures::default();
+        let error = io::Error::from_raw_os_error(126);
+        assert!(failures.failed(Ipv4Addr::new(10, 0, 0, 1), &error));
+        assert!(failures.failed(Ipv4Addr::new(10, 0, 0, 2), &error));
     }
 }

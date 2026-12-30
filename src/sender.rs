@@ -52,6 +52,23 @@ const MAX_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 /// Several changes of a record that come together are announced once.
 const ANNOUNCE_DELAY: Duration = Duration::from_millis(20);
 
+// a TTL of 0 is an mDNS "goodbye" packet per RFC 6762 §10.1 - it tells a
+// strictly RFC-compliant receiver (e.g. apple's mDNSResponder, which
+// backs `NWBrowser` on macOS/iOS, and android's `NsdManager`) to
+// immediately remove/flush the record, NOT that it exists. every record
+// this crate previously announced (PTR/SRV/TXT/A/AAAA) used a literal
+// `0` TTL, meaning a strict receiver was told to delete every single
+// announcement on arrival - this crate's own receiver (which just
+// matches on content, ignoring TTL semantics entirely) never noticed,
+// but it made every announcement invisible to the OS's Bonjour
+// browse/discovery apis on macOS/iOS/android. 120 seconds is the
+// conventional Bonjour/DNS-SD default for SRV/TXT/A/PTR records. In a
+// small swarm a live node answers much more often than that. In a large
+// swarm a node can be silent for longer than 120 seconds (see
+// `silence_limit`), so a strict receiver can drop its records until its
+// next answer. This crate's own receiver ignores the TTL.
+const ANNOUNCE_TTL_SECS: u32 = 120;
+
 pub enum MdnsMsg {
     QueryV4,
     QueryV6,
@@ -510,7 +527,9 @@ pub(crate) fn make_probe(service_name: &Name) -> Message {
 }
 
 fn make_response(discoverer: &Discoverer, service_name: &Name) -> Option<Message> {
-    if let Some(peer) = discoverer.peers.get(&discoverer.peer_id) {
+    // With no address there is no SRV record, so a PTR record would point at nothing.
+    let own = discoverer.peers.get(&discoverer.peer_id);
+    if let Some(peer) = own.filter(|peer| !peer.addrs.is_empty()) {
         let mut msg = Message::new(0, MessageType::Response, OpCode::Query);
         msg.metadata.authoritative = true;
 
@@ -518,6 +537,23 @@ fn make_response(discoverer: &Discoverer, service_name: &Name) -> Option<Message
             .expect("PeerId was checked in spawn()")
             .append_domain(service_name)
             .expect("was checked in spawn()");
+
+        // a standard DNS-SD/RFC 6763 service-type enumeration needs a PTR
+        // record under the plain service type (e.g. `_foo._udp.local.`)
+        // pointing at each instance's own name - this is the only record
+        // that lets a browser with no specific instance name in hand
+        // discover "what instances exist" for this service type at all.
+        // without it, OS-level Bonjour/mDNS-SD browse APIs that strictly
+        // follow the spec (notably Apple's `NWBrowser` on macOS/iOS, and
+        // Android's `NsdManager`) never see anything announced by this
+        // crate, even though its own receiver (which matches SRV/TXT
+        // records directly, with no PTR dependency) discovers peers using
+        // this same crate just fine.
+        msg.add_answer(Record::from_rdata(
+            service_name.clone(),
+            ANNOUNCE_TTL_SECS,
+            RData::PTR(rdata::PTR(my_srv_name.clone())),
+        ));
 
         let mut srv_map = BTreeMap::new();
         for (ip, port) in &peer.addrs {
@@ -529,7 +565,7 @@ fn make_response(discoverer: &Discoverer, service_name: &Name) -> Option<Message
                 .expect("PeerId was checked in spawn()");
             msg.add_answer(Record::from_rdata(
                 my_srv_name.clone(),
-                0,
+                ANNOUNCE_TTL_SECS,
                 RData::SRV(rdata::SRV::new(0, 0, port, target.clone())),
             ));
             for addr in addrs {
@@ -537,38 +573,41 @@ fn make_response(discoverer: &Discoverer, service_name: &Name) -> Option<Message
                     IpAddr::V4(addr) => {
                         msg.add_additional(Record::from_rdata(
                             target.clone(),
-                            0,
+                            ANNOUNCE_TTL_SECS,
                             RData::A(rdata::A::from(addr)),
                         ));
                     }
                     IpAddr::V6(addr) => {
                         msg.add_additional(Record::from_rdata(
                             target.clone(),
-                            0,
+                            ANNOUNCE_TTL_SECS,
                             RData::AAAA(rdata::AAAA::from(addr)),
                         ));
                     }
                 }
             }
         }
-        if !peer.txt.is_empty() {
-            let parts = peer
-                .txt
-                .iter()
-                .filter_map(|(k, v)| {
-                    if k.is_empty() {
-                        None
-                    } else {
-                        Some(match v {
-                            None => k.to_string(),
-                            Some(v) => format!("{k}={v}"),
-                        })
-                    }
-                })
-                .collect();
-            let rdata = TXT::new(parts);
-            let record = Record::from_rdata(my_srv_name, 0, RData::TXT(rdata));
-            msg.add_answer(record);
+        // RFC 6763 section 6: each instance has a TXT record. With no attribute it holds 1
+        // empty string, not 0 strings (section 6.1).
+        let mut parts: Vec<Vec<u8>> = peer
+            .txt
+            .iter()
+            .filter(|(k, _)| !k.is_empty())
+            .map(|(k, v)| match v {
+                None => k.clone().into_bytes(),
+                Some(v) => format!("{k}={v}").into_bytes(),
+            })
+            .collect();
+        if parts.is_empty() {
+            parts.push(Vec::new());
+        }
+        match TXT::try_new(parts.into_iter()) {
+            Ok(txt) => {
+                let record = Record::from_rdata(my_srv_name, ANNOUNCE_TTL_SECS, RData::TXT(txt));
+                msg.add_answer(record);
+            }
+            // Only if all attributes together are longer than a record can be.
+            Err(err) => tracing::warn!("TXT record not sent: {err}"),
         }
         Some(msg)
     } else {
@@ -1240,5 +1279,169 @@ mod tests {
             min_latency < Duration::from_millis(280),
             "failed forced response must not set has_responded (extra_delay = 300 ms); min latency was {min_latency:?}"
         );
+    }
+
+    fn service() -> Name {
+        Name::from_str("_svc._udp.local.").expect("service name")
+    }
+
+    fn test_ip() -> IpAddr {
+        IpAddr::from([192, 0, 2, 1])
+    }
+
+    /// The message as a receiver reads it.
+    fn over_the_wire(msg: &Message) -> Message {
+        Message::from_vec(&msg.to_vec().expect("encodes")).expect("decodes")
+    }
+
+    /// The strings of each TXT record in the answers.
+    fn txt_records(msg: &Message) -> Vec<Vec<Vec<u8>>> {
+        msg.answers
+            .iter()
+            .filter_map(|record| match &record.data {
+                RData::TXT(txt) => Some(txt.txt_data.iter().map(|s| s.to_vec()).collect()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_instance_without_attributes_sends_a_txt_record_with_one_empty_string() {
+        let mut discoverer =
+            Discoverer::new("svc".to_owned(), "peer".to_owned()).with_addrs(1, [test_ip()]);
+        let one_empty_string = vec![vec![Vec::new()]];
+
+        let response = make_response(&discoverer, &service()).expect("a response");
+        assert_eq!(txt_records(&over_the_wire(&response)), one_empty_string);
+
+        // An empty key is no attribute.
+        let peer = discoverer.peers.get_mut("peer").expect("own entry");
+        peer.txt.insert(String::new(), Some("v".to_owned()));
+        let response = make_response(&discoverer, &service()).expect("a response");
+        assert_eq!(txt_records(&over_the_wire(&response)), one_empty_string);
+    }
+
+    #[test]
+    fn a_peer_without_addresses_sends_no_answer_until_it_has_one() {
+        let mut discoverer = Discoverer::new("svc".to_owned(), "peer".to_owned());
+        let service = service();
+        let mut apply = |input| update_response(&mut discoverer, &service, input);
+        let types = |msg: Option<Message>| -> Option<Vec<RecordType>> {
+            let msg = over_the_wire(&msg?);
+            Some(msg.answers.iter().map(Record::record_type).collect())
+        };
+        let all = Some(vec![RecordType::PTR, RecordType::SRV, RecordType::TXT]);
+
+        let attribute = guardian::Input::SetTxt("k".to_owned(), None);
+        assert_eq!(types(apply(attribute)), None);
+        let added = apply(guardian::Input::AddAddr(1, vec![test_ip()]));
+        assert_eq!(types(added), all);
+        assert_eq!(types(apply(guardian::Input::RemoveAddr(test_ip()))), None);
+        let added = apply(guardian::Input::AddAddr(1, vec![test_ip()]));
+        assert_eq!(types(added), all);
+        assert_eq!(types(apply(guardian::Input::RemovePort(1))), None);
+    }
+
+    /// What our receiver reads from `packet`.
+    async fn read_by_receiver(packet: &[u8]) -> BTreeMap<String, Peer> {
+        match received(packet).await {
+            MdnsMsg::Response(_, peers) => peers,
+            _ => panic!("not a response"),
+        }
+    }
+
+    /// The message that our receiver gives to the sender for `packet` on IPv4.
+    async fn received(packet: &[u8]) -> MdnsMsg {
+        use acto::ActoRuntime;
+        let runtime = acto::AcTokio::from_handle("receive-test", tokio::runtime::Handle::current());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink = runtime.spawn_actor(
+            "sink",
+            move |mut ctx: ActoCell<MdnsMsg, AcTokioRuntime>| async move {
+                while let ActoInput::Message(msg) = ctx.recv().await {
+                    let _ = tx.send(msg);
+                }
+            },
+        );
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = socket.local_addr().expect("address");
+        let socket = std::sync::Arc::new(socket);
+        let (service, target) = (service(), sink.me.clone());
+        runtime.spawn_actor("receiver", move |ctx| {
+            crate::receiver::receiver(ctx, service, socket, IP::Ipv4, target)
+        });
+        let from = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        from.send_to(packet, address).await.expect("send");
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("in time")
+            .expect("a message")
+    }
+
+    fn attributes(peer: &Peer) -> Vec<(&str, Option<&str>)> {
+        peer.txt_attributes().collect()
+    }
+
+    /// Other implementations set the top bit of the class, the cache-flush bit of RFC 6762
+    /// section 10.2. This node does not send it.
+    #[tokio::test]
+    async fn a_txt_record_with_the_cache_flush_bit_is_read() {
+        let discoverer = Discoverer::new("svc".to_owned(), "peer".to_owned())
+            .with_addrs(1, [test_ip()])
+            .with_txt_attributes([("k".to_owned(), Some("v".to_owned()))])
+            .expect("attributes");
+        let response = make_response(&discoverer, &service()).expect("a response");
+        let mut packet = response.to_vec().expect("encodes");
+
+        // Type TXT, class IN, the TTL.
+        let mut head = vec![0, 16, 0, 1];
+        head.extend(ANNOUNCE_TTL_SECS.to_be_bytes());
+        let found: Vec<usize> = (0..=packet.len() - head.len())
+            .filter(|at| packet[*at..].starts_with(&head))
+            .collect();
+        assert_eq!(found.len(), 1, "1 TXT record");
+        packet[found[0] + 2] = 0x80;
+
+        let peers = read_by_receiver(&packet).await;
+        assert_eq!(attributes(&peers["peer"]), [("k", Some("v"))]);
+    }
+
+    fn hex(msg: &Message) -> String {
+        let bytes = msg.to_vec().expect("encodes");
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// Older nodes skip each question and record whose class is not IN, so the bytes that
+    /// this node sends hold no other class.
+    #[test]
+    fn the_sent_bytes_hold_the_class_in_only() {
+        let discoverer = Discoverer::new("svc".to_owned(), "peer".to_owned())
+            .with_addrs(1, [test_ip()])
+            .with_txt_attributes([("k".to_owned(), Some("v".to_owned()))])
+            .expect("attributes");
+        let response = make_response(&discoverer, &service()).expect("a response");
+        assert_eq!(
+            hex(&make_query(&service())),
+            "000000000001000000000000045f737663045f756470056c6f63616c00000c0001"
+        );
+        assert_eq!(hex(&response), "000084000000000300000001045f737663045f756470056c6f63616c00000c00010000007800070470656572c00cc0270021000100000078001400000000000106706565722d31056c6f63616c00c02700100001000000780004036b3d76c04000010001000000780004c0000201");
+    }
+
+    /// RFC 6762 section 5.4: the top bit of the class of a question asks for a unicast
+    /// answer. It is a query like any other, and this node answers it by multicast.
+    #[tokio::test]
+    async fn a_query_with_the_unicast_response_bit_is_a_query() {
+        let mut packet = make_query(&service()).to_vec().expect("encodes");
+        assert!(matches!(received(&packet).await, MdnsMsg::QueryV4));
+
+        // The class ends the only question.
+        let class = packet.len() - 2;
+        assert_eq!(packet[class..], [0, 1]);
+        packet[class] = 0x80;
+        assert!(matches!(received(&packet).await, MdnsMsg::QueryV4));
     }
 }
