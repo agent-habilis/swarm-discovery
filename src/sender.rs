@@ -62,11 +62,11 @@ const ANNOUNCE_DELAY: Duration = Duration::from_millis(20);
 // matches on content, ignoring TTL semantics entirely) never noticed,
 // but it made every announcement invisible to the OS's Bonjour
 // browse/discovery apis on macOS/iOS/android. 120 seconds is the
-// conventional Bonjour/DNS-SD default for SRV/TXT/A/PTR records, and
-// comfortably longer than this crate's own re-announce cadence (as low
-// as 700ms for `Discoverer::new_interactive`, 10s by default - see
-// `Discoverer::new`'s own `tau: Duration::from_secs(10)`), so a live
-// peer's record is always refreshed well before it would ever expire.
+// conventional Bonjour/DNS-SD default for SRV/TXT/A/PTR records. In a
+// small swarm a live node answers much more often than that. In a large
+// swarm a node can be silent for longer than 120 seconds (see
+// `silence_limit`), so a strict receiver can drop its records until its
+// next answer. This crate's own receiver ignores the TTL.
 const ANNOUNCE_TTL_SECS: u32 = 120;
 
 pub enum MdnsMsg {
