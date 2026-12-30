@@ -585,24 +585,27 @@ fn make_response(discoverer: &Discoverer, service_name: &Name) -> Option<Message
                 }
             }
         }
-        if !peer.txt.is_empty() {
-            let parts = peer
-                .txt
-                .iter()
-                .filter_map(|(k, v)| {
-                    if k.is_empty() {
-                        None
-                    } else {
-                        Some(match v {
-                            None => k.to_string(),
-                            Some(v) => format!("{k}={v}"),
-                        })
-                    }
-                })
-                .collect();
-            let rdata = TXT::new(parts);
-            let record = Record::from_rdata(my_srv_name, ANNOUNCE_TTL_SECS, RData::TXT(rdata));
-            msg.add_answer(record);
+        // RFC 6763 section 6: each instance has a TXT record. With no attribute it holds 1
+        // empty string, not 0 strings (section 6.1).
+        let mut parts: Vec<Vec<u8>> = peer
+            .txt
+            .iter()
+            .filter(|(k, _)| !k.is_empty())
+            .map(|(k, v)| match v {
+                None => k.clone().into_bytes(),
+                Some(v) => format!("{k}={v}").into_bytes(),
+            })
+            .collect();
+        if parts.is_empty() {
+            parts.push(Vec::new());
+        }
+        match TXT::try_new(parts.into_iter()) {
+            Ok(txt) => {
+                let record = Record::from_rdata(my_srv_name, ANNOUNCE_TTL_SECS, RData::TXT(txt));
+                msg.add_answer(record);
+            }
+            // Only if all attributes together are longer than a record can be.
+            Err(err) => tracing::warn!("TXT record not sent: {err}"),
         }
         Some(msg)
     } else {
@@ -1274,5 +1277,45 @@ mod tests {
             min_latency < Duration::from_millis(280),
             "failed forced response must not set has_responded (extra_delay = 300 ms); min latency was {min_latency:?}"
         );
+    }
+
+    fn service() -> Name {
+        Name::from_str("_svc._udp.local.").expect("service name")
+    }
+
+    fn test_ip() -> IpAddr {
+        IpAddr::from([192, 0, 2, 1])
+    }
+
+    /// The message as a receiver reads it.
+    fn over_the_wire(msg: &Message) -> Message {
+        Message::from_vec(&msg.to_vec().expect("encodes")).expect("decodes")
+    }
+
+    /// The strings of each TXT record in the answers.
+    fn txt_records(msg: &Message) -> Vec<Vec<Vec<u8>>> {
+        msg.answers
+            .iter()
+            .filter_map(|record| match &record.data {
+                RData::TXT(txt) => Some(txt.txt_data.iter().map(|s| s.to_vec()).collect()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_instance_without_attributes_sends_a_txt_record_with_one_empty_string() {
+        let mut discoverer =
+            Discoverer::new("svc".to_owned(), "peer".to_owned()).with_addrs(1, [test_ip()]);
+        let one_empty_string = vec![vec![Vec::new()]];
+
+        let response = make_response(&discoverer, &service()).expect("a response");
+        assert_eq!(txt_records(&over_the_wire(&response)), one_empty_string);
+
+        // An empty key is no attribute.
+        let peer = discoverer.peers.get_mut("peer").expect("own entry");
+        peer.txt.insert(String::new(), Some("v".to_owned()));
+        let response = make_response(&discoverer, &service()).expect("a response");
+        assert_eq!(txt_records(&over_the_wire(&response)), one_empty_string);
     }
 }
